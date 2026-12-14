@@ -49,10 +49,13 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
     }
   }
 
-  function trackAiUsage(session, task) {
+  function trackAiUsage(session, task, getActiveTask = () => undefined) {
     session.on('assistant.usage', (event) => {
       const { inputTokens = 0, outputTokens = 0 } = event.data;
-      task.aiTokenUsage = (task.aiTokenUsage ?? 0) + inputTokens + outputTokens;
+      const tokens = inputTokens + outputTokens;
+      task.aiTokenUsage = (task.aiTokenUsage ?? 0) + tokens;
+      const activeTask = getActiveTask();
+      if (activeTask) activeTask.aiTokenUsage = (activeTask.aiTokenUsage ?? 0) + tokens;
     });
   }
 
@@ -60,6 +63,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
     const [naming, pull, branch] = run.tasks;
     let client;
     let current = naming;
+    let activeImplementationTask;
     let initialHead;
     try {
       naming.startedAt = now();
@@ -157,7 +161,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
       trackAiUsage(planningSession, run.planning);
       current.sessionId = planningSession.sessionId;
       const planningResponse = await planningSession.sendAndWait({
-        prompt: `Define implementation tasks for the following request. Return only an ordered list of actionable tasks; do not implement them.${instructions.planning ? `\n\nProject-specific task-planning instructions:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
+        prompt: `Define an ordered, request-specific list of actionable implementation tasks for the following request. Make each task independently implementable, include required verification, and order tasks by dependency. Return only the tasks; do not implement them.${instructions.planning ? `\n\nProject-specific task-planning instructions:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
         responseSchema: {
           type: 'object',
           properties: {
@@ -174,6 +178,14 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         throw new Error('Task planning agent returned an invalid task list.');
       }
       run.planning.tasks = planned.tasks.map((task) => task.trim());
+      run.implementation.tasks = run.planning.tasks.map((task, index) => ({
+        id: `implementation-${index + 1}`,
+        label: task,
+        status: 'pending',
+        output: '',
+        startedAt: null,
+        finishedAt: null,
+      }));
       current.output += run.planning.tasks.map((task, index) => `${index + 1}. ${task}`).join('\n');
       current.finishedAt = now();
       current.status = 'done';
@@ -191,23 +203,31 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         onPermissionRequest: approveImplementation,
         streaming: true,
       });
-      trackAiUsage(implementationSession, current);
+      trackAiUsage(implementationSession, current, () => activeImplementationTask);
       current.sessionId = implementationSession.sessionId;
       const streamedMessages = new Set();
       const observedMessages = new Set();
       implementationSession.on('assistant.message_delta', (event) => {
         streamedMessages.add(event.data.messageId);
         current.output += event.data.deltaContent;
+        if (activeImplementationTask) activeImplementationTask.output += event.data.deltaContent;
       });
       implementationSession.on('assistant.message', (event) => {
         observedMessages.add(event.data.messageId);
-        if (!streamedMessages.has(event.data.messageId)) current.output += `${event.data.content}\n`;
+        if (!streamedMessages.has(event.data.messageId)) {
+          current.output += `${event.data.content}\n`;
+          if (activeImplementationTask) activeImplementationTask.output += `${event.data.content}\n`;
+        }
       });
       implementationSession.on('tool.execution_start', (event) => {
-        current.output += `\nTool: ${event.data.toolName}\n${JSON.stringify(event.data.arguments ?? {})}\n`;
+        const output = `\nTool: ${event.data.toolName}\n${JSON.stringify(event.data.arguments ?? {})}\n`;
+        current.output += output;
+        if (activeImplementationTask) activeImplementationTask.output += output;
       });
       implementationSession.on('tool.execution_complete', (event) => {
-        current.output += `${event.data.result?.detailedContent ?? event.data.result?.content ?? ''}${event.data.error?.message ?? ''}\n`;
+        const output = `${event.data.result?.detailedContent ?? event.data.result?.content ?? ''}${event.data.error?.message ?? ''}\n`;
+        current.output += output;
+        if (activeImplementationTask) activeImplementationTask.output += output;
       });
       async function implement(message) {
         const implementationResponse = await implementationSession.sendAndWait({
@@ -226,6 +246,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         const result = JSON.parse(implementationResponse?.data?.content ?? '');
         if (!observedMessages.has(implementationResponse?.data?.messageId) && !streamedMessages.has(implementationResponse?.data?.messageId)) {
           current.output += `\n${implementationResponse.data.content}\n`;
+          if (activeImplementationTask) activeImplementationTask.output += `\n${implementationResponse.data.content}\n`;
         }
         if (!['completed', 'blocked'].includes(result.status) || typeof result.summary !== 'string' || typeof result.commitMessage !== 'string') {
           throw new Error('Implementation agent returned an invalid completion result.');
@@ -233,7 +254,23 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         if (result.status !== 'completed') throw new Error(`Implementation blocked: ${result.summary}`);
         return result;
       }
-      const result = await implement(`Implement the following request in ${worktree} on branch ${name}. Complete the planned tasks in order:${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nRequest:\n${prompt}\n\nImplementation tasks:\n${run.planning.tasks.map((task, index) => `${index + 1}. ${task}`).join('\n')}`);
+      let result;
+      for (const [index, task] of run.implementation.tasks.entries()) {
+        current = run.implementation;
+        activeImplementationTask = task;
+        task.startedAt = now();
+        task.status = 'running';
+        try {
+          result = await implement(`Implement task ${index + 1} of ${run.implementation.tasks.length} in ${worktree} on branch ${name}. Complete this task before moving to the next task. For this invocation, the current task is the requested work; return completed only after it and its checks are complete, even if later tasks remain.${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nOriginal request:\n${prompt}\n\nOrdered implementation tasks:\n${run.planning.tasks.map((plannedTask, plannedIndex) => `${plannedIndex + 1}. ${plannedTask}`).join('\n')}\n\nCurrent task:\n${index + 1}. ${task.label}\n\nImplement only the current task; preserve earlier work and return a commit message summarizing the overall request.`);
+          task.finishedAt = now();
+          task.status = 'done';
+        } catch (error) {
+          task.finishedAt = now();
+          task.status = 'failed';
+          throw error;
+        }
+      }
+      activeImplementationTask = undefined;
       current.finishedAt = now();
       current.status = 'done';
       current = run.integration[0];
@@ -270,6 +307,15 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         },
       });
     } catch (error) {
+      if (current === run.implementation && !activeImplementationTask) {
+        const task = run.implementation.tasks?.find((entry) => entry.status === 'pending');
+        if (task) {
+          task.startedAt = current.startedAt;
+          task.finishedAt = now();
+          task.status = 'failed';
+          task.output += `\nError: ${error.message}\n`;
+        }
+      }
       current.finishedAt = now();
       current.status = 'failed';
       current.output += `\nError: ${error.message}\n`;

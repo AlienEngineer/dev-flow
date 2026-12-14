@@ -235,6 +235,7 @@ describe('dev-flow', () => {
     expect(page).toContain('data-instruction-step="setup"');
     expect(page).toContain('data-instruction-step="planning"');
     expect(page).toContain('data-instruction-step="implementation"');
+    expect(page).toContain('run?.implementation?.tasks?.length');
     expect(page).toContain('data-instruction-step="integration"');
     expect(page).toContain("fetch('instructions/open'");
     expect(page).not.toContain('instructions-form');
@@ -412,6 +413,11 @@ describe('dev-flow', () => {
         onPrompt: (prompt) => prompts.push(prompt),
         onSession: (config) => sessions.push(config),
         usage: { inputTokens: 120, outputTokens: 30 },
+        planning: Promise.resolve(JSON.stringify({ tasks: [
+          'Inspect the existing login flow',
+          'Add login support',
+          'Run focused login checks',
+        ] })),
       }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
@@ -445,11 +451,22 @@ describe('dev-flow', () => {
     expect(prompts[0]).toContain('Request:\nAdd login');
     expect(prompts[1]).toContain('Keep the task list focused.');
     expect(prompts[2]).toContain("Follow this project's conventions.");
-    expect(prompts[2]).toContain('1. Add greeting support');
-    expect(run.planning).toMatchObject({ status: 'done', tasks: ['Add greeting support'] });
+    expect(prompts[2]).toContain('1. Inspect the existing login flow');
+    expect(prompts[2]).toContain('Current task:\n1. Inspect the existing login flow');
+    expect(prompts[3]).toContain('Current task:\n2. Add login support');
+    expect(prompts[4]).toContain('Current task:\n3. Run focused login checks');
+    expect(run.planning).toMatchObject({ status: 'done', tasks: [
+      'Inspect the existing login flow', 'Add login support', 'Run focused login checks',
+    ] });
+    expect(run.implementation.tasks.map((task: { label: string; status: string }) => [task.label, task.status])).toEqual([
+      ['Inspect the existing login flow', 'done'],
+      ['Add login support', 'done'],
+      ['Run focused login checks', 'done'],
+    ]);
     expect(run.tasks[0].aiTokenUsage).toBe(150);
     expect(run.planning.aiTokenUsage).toBe(150);
-    expect(run.implementation.aiTokenUsage).toBe(150);
+    expect(run.implementation.aiTokenUsage).toBe(450);
+    expect(run.implementation.tasks.map((task: { aiTokenUsage: number }) => task.aiTokenUsage)).toEqual([150, 150, 150]);
     expect(run.tasks[1].output).toContain('refs/remotes/origin/main');
     expect(run.tasks[2].output).toContain('git worktree add -b feature/add-login');
     expect((await git('git', ['branch', '--show-current'], { cwd: directory })).stdout.trim()).toBe('main');
@@ -534,6 +551,7 @@ describe('dev-flow', () => {
     finish('{"status":"blocked","summary":"Missing requirement","commitMessage":""}');
     await waitFor(() => run.implementation.status === 'failed');
     expect(run.implementation.output).toContain('Missing requirement');
+    expect(run.implementation.tasks[0].status).toBe('failed');
     expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
   });
 
