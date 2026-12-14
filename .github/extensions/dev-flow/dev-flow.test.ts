@@ -58,6 +58,36 @@ async function setupRepository() {
   return { directory, remote, root, worktreeDirectory };
 }
 
+function completedSession(id: string) {
+  return {
+    id,
+    ownerSessionId: 'session-a',
+    recovery: { status: 'completed', currentStepId: null, lastCompletedStepId: 'integration' },
+    testCase: { id: 'test-cases', label: 'Define behavior-focused test cases', status: 'done', output: '', startedAt: null, finishedAt: null, specification: null },
+    testWriter: { id: 'test-writer', label: 'Implement and run tests', status: 'done', output: '', startedAt: null, finishedAt: null },
+  };
+}
+
+async function setupRunServer(runs: ReturnType<typeof completedSession>[] = []) {
+  const directory = await mkdtemp(join(tmpdir(), 'dev-flow-runs-'));
+  cleanup.push(() => rm(directory, { recursive: true, force: true }));
+  const recoveryDirectory = join(directory, 'runs');
+  const store = await createRecoveryStore(recoveryDirectory);
+  for (const run of runs) await store.save(run);
+  const workflow = createTestWorkflow({
+    ownerSessionId: 'session-a',
+    worktreeDirectory: join(directory, 'worktrees'),
+    recoveryDirectory,
+    createClient: () => fakeClient(new Promise<string>(() => {})),
+    getWorkingDirectory: async () => directory,
+  });
+  cleanup.push(() => workflow.close());
+  await workflow.ready;
+  const server = createServer(async () => [], 'session-a', workflow);
+  cleanup.push(() => server.close());
+  return { url: await server.open(), workflow };
+}
+
 async function waitFor(predicate: () => boolean) {
   const deadline = Date.now() + 5000;
   while (!predicate()) {
@@ -461,6 +491,7 @@ describe('dev-flow', () => {
     let resumeCalls = 0;
     const workflow: any = {
       list: () => [run],
+      listPersisted: async () => [run],
       context: async () => '/repo',
       retry: async (id: string) => { expect(id).toBe(run.id); retryCalls++; run.recovery.status = 'running'; return run; },
       resume: async (id: string) => { expect(id).toBe(run.id); resumeCalls++; run.recovery.status = 'running'; return run; },
@@ -484,6 +515,63 @@ describe('dev-flow', () => {
     expect(resumeCalls).toBe(1);
     expect((await (await fetch(`${url}runs`)).json()).runs[0].recovery.status).toBe('running');
   });
+
+  test('C1 removes a previously completed session from the user\'s runs', async () => {
+    const { url } = await setupRunServer([completedSession('session-1')]);
+    const headers = { Origin: new URL(url).origin, 'Content-Type': 'application/json' };
+    expect((await (await fetch(url + 'runs')).json()).runs.map((run: { id: string }) => run.id)).toContain('session-1');
+
+    const removal = await fetch(url + 'runs/session-1', { method: 'DELETE', headers });
+    expect(removal.status).toBe(200);
+    expect(await removal.json()).toEqual({ id: 'session-1' });
+    expect((await (await fetch(url + 'runs')).json()).runs.map((run: { id: string }) => run.id)).not.toContain('session-1');
+  });
+
+  test('C2 removes one completed session without changing another', async () => {
+    const session2 = completedSession('session-2');
+    const { url } = await setupRunServer([completedSession('session-1'), session2]);
+    const headers = { Origin: new URL(url).origin, 'Content-Type': 'application/json' };
+
+    const removal = await fetch(url + 'runs/session-1', { method: 'DELETE', headers });
+    expect(removal.status).toBe(200);
+    const remaining = (await (await fetch(url + 'runs')).json()).runs;
+    expect(remaining).toEqual([session2]);
+  });
+
+  test('C3 keeps an ongoing session present when completed-session removal is requested', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const workflow = createTestWorkflow({
+      ownerSessionId: 'session-a',
+      worktreeDirectory,
+      createClient: () => fakeClient(new Promise<string>(() => {})),
+      getWorkingDirectory: async () => directory,
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Ongoing session');
+    await workflow.flush();
+    const server = createServer(async () => [], 'session-a', workflow);
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    const headers = { Origin: new URL(url).origin, 'Content-Type': 'application/json' };
+
+    const removal = await fetch(url + 'runs/' + run.id, { method: 'DELETE', headers });
+    expect(removal.status).toBe(409);
+    expect(await removal.json()).toEqual({ error: 'Only completed runs can be removed.' });
+    expect(workflow.list().find((entry) => entry.id === run.id)?.recovery.status).toBe('running');
+    expect((await (await fetch(url + 'runs')).json()).runs.map((entry: { id: string }) => entry.id)).toContain(run.id);
+  });
+
+  test('C4 leaves other sessions unchanged when removal targets a missing session', async () => {
+    const session1 = completedSession('session-1');
+    const { url } = await setupRunServer([session1]);
+    const headers = { Origin: new URL(url).origin, 'Content-Type': 'application/json' };
+
+    const removal = await fetch(url + 'runs/missing-session', { method: 'DELETE', headers });
+    expect(removal.status).toBe(404);
+    expect(await removal.json()).toEqual({ error: 'Run not found.' });
+    expect((await (await fetch(url + 'runs')).json()).runs).toEqual([session1]);
+  });
+
   test('downloads and runs the official installer and removes its temporary directory', async () => {
     const calls: Array<[string, string[]]> = [];
     await updateDevFlow(async (command: string, args: string[]) => { calls.push([command, args]); });
@@ -1582,6 +1670,7 @@ describe('dev-flow', () => {
     const workflow = {
       start(prompt: string) { prompts.push(prompt); return { id: 'run' }; },
       list() { return [{ id: 'run' }]; },
+      listPersisted: async () => [],
       context: async () => '/repo',
     };
     const server = createServer(async () => [], 'session-a', workflow);

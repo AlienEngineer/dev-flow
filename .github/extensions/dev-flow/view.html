@@ -16,6 +16,11 @@
     .hint { color: #9baac0; font-size: 12px; line-height: 1.45; }
     .sidebar-hint { margin: 8px 0 16px; }
     .sidebar-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+    .sidebar-item { display: flex; align-items: stretch; gap: 6px; }
+    .sidebar-item > button:first-child { flex: 1; width: auto; min-width: 0; }
+    .sidebar-list .sidebar-remove { width: auto; flex-shrink: 0; padding: 6px 8px; border-color: #624044; background: #291a20; font-size: 11px; }
+    .sidebar-list .sidebar-remove:hover { border-color: #b35f67; background: #382027; }
+    .sidebar-list .sidebar-remove:disabled { cursor: wait; opacity: .6; }
     .sidebar-update { margin-top: auto; padding-top: 24px; }
     .sidebar-version { padding: 6px 8px; color: #b8c8df; font-size: 11px; border: 1px solid #466185; border-radius: 6px; background: #14243b; }
     .sidebar-version:hover { border-color: #74a9ff; }
@@ -350,6 +355,8 @@
     let recoveryMessageRunId;
     let currentSessionId;
     let runs = [];
+    const removedRunIds = new Set();
+    let removeError;
     let queuedPrompts = [];
     let renderedSessions = '';
     const initialTasks = [
@@ -384,7 +391,7 @@
         queuedPrompts = await queueResponse.json();
         currentSessionId = data.currentSession;
         const previousRunIds = new Set(runs.map((run) => run.id));
-        runs = runData.runs;
+        runs = runData.runs.filter((run) => !removedRunIds.has(run.id));
         sessionCount.textContent = String(new Set([...data.sessions, ...runs.map((run) => run.id)]).size);
         if (!data.sessions.includes(selected)) {
           selected = data.sessions.includes(data.currentSession) ? data.currentSession : data.sessions[0];
@@ -401,6 +408,7 @@
           for (const id of data.sessions) {
             if (runs.some((run) => run.id === id)) continue;
             const item = document.createElement('li');
+            item.className = 'sidebar-item';
             const button = createSidebarButton(id === data.currentSession ? `${id} (current)` : id, sessionStatus(id));
             button.dataset.sessionId = id;
             button.setAttribute('aria-pressed', String(id === selected));
@@ -410,15 +418,25 @@
           }
           for (const run of runs) {
             const item = document.createElement('li');
+            item.className = 'sidebar-item';
             const button = createSidebarButton(run.branch || run.id, sidebarStatus(run.recovery?.status));
             button.dataset.runId = run.id;
             button.addEventListener('click', () => { selectedRun = run.id; selectedTask = undefined; renderSelection(); });
             item.append(button);
+            if (run.recovery?.status === 'completed') {
+              const removeButton = document.createElement('button');
+              removeButton.type = 'button';
+              removeButton.className = 'sidebar-remove';
+              removeButton.textContent = 'Remove';
+              removeButton.setAttribute('aria-label', 'Remove completed session: ' + (run.branch || run.id));
+              removeButton.addEventListener('click', () => removeCompletedRun(run, removeButton));
+              item.append(removeButton);
+            }
             list.append(item);
           }
           renderedSessions = sessionKey;
         }
-        error.hidden = true;
+        if (!removeError) error.hidden = true;
         renderQueue();
         connection.textContent = 'Live';
         connection.classList.add('live');
@@ -428,6 +446,41 @@
         error.hidden = false;
         connection.textContent = 'Disconnected';
         connection.classList.remove('live');
+      }
+    }
+    async function removeCompletedRun(run, button) {
+      if (run.recovery?.status !== 'completed') return;
+      button.disabled = true;
+      button.textContent = 'Removing...';
+      try {
+        const response = await fetch('runs/' + encodeURIComponent(run.id), {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+        removedRunIds.add(run.id);
+        runs = runs.filter((entry) => entry.id !== run.id);
+        for (const item of list.querySelectorAll('li')) {
+          if (item.querySelector('[data-run-id]')?.dataset.runId === run.id) item.remove();
+        }
+        sessionCount.textContent = String(Math.max(0, Number(sessionCount.textContent) - 1));
+        if (selectedRun === run.id) {
+          selectedRun = undefined;
+          selectedTask = undefined;
+        }
+        renderedSessions = '';
+        removeError = undefined;
+        error.hidden = true;
+        renderSelection();
+        await refresh();
+      } catch (failure) {
+        removeError = 'Unable to remove session: ' + failure.message;
+        error.textContent = removeError;
+        error.hidden = false;
+      } finally {
+        button.disabled = false;
+        button.textContent = 'Remove';
       }
     }
     function renderQueue() {

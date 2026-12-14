@@ -114,11 +114,21 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
             return;
           }
           const [encodedId, action, ...extra] = request.url.slice(`${base}runs/`.length).split('/');
-          if (request.method !== 'POST' || !encodedId || !['retry', 'resume'].includes(action) || extra.length) {
+          const removing = request.method === 'DELETE' && action === undefined;
+          if (!encodedId || extra.length || !(removing || (request.method === 'POST' && ['retry', 'resume'].includes(action)))) {
             response.writeHead(404).end();
             return;
           }
           try {
+            let id;
+            try { id = decodeURIComponent(encodedId); } catch {
+              throw Object.assign(new Error('Run ID must be URL-encoded.'), { statusCode: 400 });
+            }
+            if (removing) {
+              const run = await workflow.removeRun(id);
+              response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(run));
+              return;
+            }
             let body = '';
             for await (const chunk of request) {
               body += chunk;
@@ -129,7 +139,6 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
             if (!value || typeof value !== 'object' || Array.isArray(value)) {
               throw Object.assign(new Error('Request body must be a JSON object.'), { statusCode: 400 });
             }
-            const id = decodeURIComponent(encodedId);
             const run = await workflow[action](id);
             response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(run));
           } catch (error) {
@@ -167,8 +176,15 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
           }
         } else if (request.url === `${base}runs` && workflow) {
           try {
-            const runs = new Map((await listSharedRuns()).map((run) => [run.id, run]));
-            for (const run of workflow.list()) runs.set(run.id, run);
+            const persistedRuns = await workflow.listPersisted();
+            const persistedRunIds = new Set(persistedRuns.map((run) => run.id));
+            const runs = new Map(persistedRuns.map((run) => [run.id, run]));
+            for (const run of await listSharedRuns()) {
+              if (!persistedRunIds.has(run.id) && run.recovery?.status !== 'completed') runs.set(run.id, run);
+            }
+            for (const run of workflow.list()) {
+              if (persistedRunIds.has(run.id) || run.recovery?.status !== 'completed') runs.set(run.id, run);
+            }
             const cwd = await workflow.context();
             response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ runs: [...runs.values()], cwd }));
           } catch (error) {

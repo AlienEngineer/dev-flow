@@ -820,6 +820,13 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
     },
     retry(id) { return recover(id, 'failed'); },
     resume(id) { return recover(id, 'stopped'); },
+    async removeRun(id) {
+      await ready;
+      if (closed) throw new Error('Dev Flow is shutting down.');
+      const removed = await recoveryStore.remove(id);
+      runs.delete(id);
+      return removed;
+    },
     enqueue(prompt) {
       if (closed) throw new Error('Dev Flow is shutting down.');
       validatePrompt(prompt);
@@ -848,6 +855,11 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       return { ...item };
     },
     listQueue() { return queue.map((item) => ({ ...item })); },
+    async listPersisted() {
+      await ready;
+      await recoveryStore.flush();
+      return recoveryStore.load();
+    },
     list() { return [...runs.values()]; },
     ready,
     async flush() {
