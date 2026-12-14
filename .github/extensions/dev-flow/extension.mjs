@@ -70,6 +70,7 @@ workflow = createWorkflow({
   approveImplementation: approveAll,
   onError: (error) => session.log(`Dev Flow: ${error.message}`, { level: 'error' }),
 });
+await workflow.ready;
 registry.setRunProvider(() => workflow.list());
 resolveRegistry(registry);
 

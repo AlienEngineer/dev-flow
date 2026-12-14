@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { registerSession } from './sessions.mjs';
+import { createRecoveryStore } from './recovery-store.mjs';
 import { createServer } from './server.mjs';
 import { openDevFlow } from './browser.mjs';
 import { createWorkflow } from './workflow.mjs';
@@ -241,6 +242,10 @@ describe('dev-flow', () => {
     expect(page).not.toContain('instructions-form');
     expect(page).not.toContain('Save instructions');
     expect(page).toContain('id="queue-list"');
+    expect(page).toContain('id="recovery-controls"');
+    expect(page).toContain("run?.recovery?.status === 'failed' ? 'retry'");
+    expect(page).toContain("run?.recovery?.status === 'stopped' ? 'resume'");
+    expect(page).toContain("fetch(`runs/${encodeURIComponent(run.id)}/${action}`");
     expect(page).toContain('queue-actions');
     expect(page).toContain('updateQueue(entry, action)');
     const sessions = await fetch(`${url}sessions`);
@@ -249,6 +254,35 @@ describe('dev-flow', () => {
     expect((await fetch(url, { method: 'POST' })).status).toBe(405);
   });
 
+  test('routes same-origin retry and resume actions and returns updated run state', async () => {
+    const run: any = { id: 'run-a', recovery: { status: 'failed' } };
+    let retryCalls = 0;
+    let resumeCalls = 0;
+    const workflow: any = {
+      list: () => [run],
+      context: async () => '/repo',
+      retry: async (id: string) => { expect(id).toBe(run.id); retryCalls++; run.recovery.status = 'running'; return run; },
+      resume: async (id: string) => { expect(id).toBe(run.id); resumeCalls++; run.recovery.status = 'running'; return run; },
+    };
+    const server = createServer(async () => [], 'session-a', workflow);
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    const headers = { Origin: new URL(url).origin, 'Content-Type': 'application/json' };
+    const retryUrl = `${url}runs/${run.id}/retry`;
+    expect((await fetch(retryUrl, { method: 'POST', headers: { ...headers, Origin: 'https://untrusted.example' }, body: '{}' })).status).toBe(403);
+    expect(retryCalls).toBe(0);
+    const retried = await fetch(retryUrl, { method: 'POST', headers, body: '{}' });
+    expect(retried.status).toBe(200);
+    expect(await retried.json()).toMatchObject({ recovery: { status: 'running' } });
+    expect(retryCalls).toBe(1);
+    expect((await (await fetch(`${url}runs`)).json()).runs[0].recovery.status).toBe('running');
+    run.recovery.status = 'stopped';
+    const resumed = await fetch(`${url}runs/${run.id}/resume`, { method: 'POST', headers, body: '{}' });
+    expect(resumed.status).toBe(200);
+    expect(await resumed.json()).toMatchObject({ recovery: { status: 'running' } });
+    expect(resumeCalls).toBe(1);
+    expect((await (await fetch(`${url}runs`)).json()).runs[0].recovery.status).toBe('running');
+  });
   test('downloads and runs the official installer and removes its temporary directory', async () => {
     const calls: Array<[string, string[]]> = [];
     await updateDevFlow(async (command: string, args: string[]) => { calls.push([command, args]); });
@@ -532,6 +566,242 @@ describe('dev-flow', () => {
     expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
   });
 
+  test('persists failed recovery state and completed setup steps across workflow restart', async () => {
+    const { directory, root, worktreeDirectory } = await setupRepository();
+    const options = {
+      createClient: () => fakeClient(Promise.resolve('feature/invalid-plan'), undefined, {
+        planning: Promise.resolve('{"tasks":[]}'),
+      }),
+      worktreeDirectory,
+      recoveryDirectory: join(root, 'recovery'),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    };
+    const workflow = createTestWorkflow(options);
+    cleanup.push(() => workflow.close());
+    await workflow.ready;
+    const run = workflow.start('Implement the request');
+    await waitFor(() => run.recovery.status === 'failed');
+    await workflow.flush();
+    await workflow.close();
+
+    const restarted = createTestWorkflow(options);
+    cleanup.push(() => restarted.close());
+    await restarted.ready;
+    const restored = restarted.list().find((entry) => entry.id === run.id)!;
+    expect(restored.recovery).toMatchObject({ status: 'failed', currentStepId: 'planning', lastCompletedStepId: 'branch' });
+    expect(restored.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
+    expect(restored.planning.status).toBe('failed');
+    expect(restored.implementation.status).toBe('pending');
+    await expect(restarted.resume(run.id)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(restarted.retry('missing-run')).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  test('persists an intentional stop at the last completed setup step', async () => {
+    const { directory, root, worktreeDirectory } = await setupRepository();
+    let resolveName!: (value: string) => void;
+    let markPromptStarted!: () => void;
+    const name = new Promise<string>((resolve) => { resolveName = resolve; });
+    const promptStarted = new Promise<void>((resolve) => { markPromptStarted = resolve; });
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(name, undefined, { onPrompt: () => markPromptStarted() }),
+      worktreeDirectory,
+      recoveryDirectory: join(root, 'recovery'),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    await workflow.ready;
+    const run = workflow.start('Stop this request');
+    await promptStarted;
+    await workflow.close();
+    expect(run.recovery.status).toBe('stopped');
+    expect(run.tasks[0].status).toBe('stopped');
+
+    resolveName('feature/stopped');
+    await waitFor(() => run.recovery.status === 'stopped' && run.tasks[0].status === 'done');
+    await workflow.flush();
+    const persisted = (await (await createRecoveryStore(join(root, 'recovery'))).load())[0];
+    expect(persisted.recovery).toMatchObject({ status: 'stopped', currentStepId: null, lastCompletedStepId: 'name' });
+    expect(persisted.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'pending', 'pending']);
+  });
+
+  test('marks persisted in-progress work stopped without resetting completed or pending tasks', async () => {
+    const { directory, root, worktreeDirectory } = await setupRepository();
+    const makeTask = (id: string, status: string) => ({
+      id,
+      label: id,
+      status,
+      output: '',
+      startedAt: status === 'pending' ? null : 100,
+      finishedAt: status === 'done' ? 200 : null,
+    });
+    const interrupted = {
+      id: 'interrupted-run',
+      ownerSessionId: 'previous-session',
+      prompt: 'Continue the interrupted request',
+      recovery: { status: 'running', currentStepId: 'implementation-2', lastCompletedStepId: 'implementation-1' },
+      cwd: null,
+      branch: 'feature/interrupted',
+      tasks: ['name', 'pull', 'branch'].map((id) => makeTask(id, 'done')),
+      planning: { ...makeTask('planning', 'done'), tasks: ['First', 'Second', 'Third'] },
+      implementation: {
+        ...makeTask('implementation', 'running'),
+        tasks: [makeTask('implementation-1', 'done'), makeTask('implementation-2', 'running'), makeTask('implementation-3', 'pending')],
+      },
+      integration: ['commit', 'merge', 'push', 'create-pr', 'merge-pr', 'pull-main'].map((id) => makeTask(id, 'pending')),
+    };
+    const recoveryStore = await createRecoveryStore(join(root, 'recovery'));
+    await recoveryStore.save(interrupted);
+    const options = {
+      createClient: () => fakeClient(Promise.resolve('unused')),
+      worktreeDirectory,
+      recoveryDirectory: join(root, 'recovery'),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    };
+    const workflow = createTestWorkflow(options);
+    cleanup.push(() => workflow.close());
+    await workflow.ready;
+    const restored = workflow.list()[0];
+    expect(restored.recovery).toMatchObject({ status: 'stopped', currentStepId: 'implementation-2', lastCompletedStepId: 'implementation-1' });
+    expect(restored.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
+    expect(restored.planning.status).toBe('done');
+    expect(restored.implementation.status).toBe('stopped');
+    expect(restored.implementation.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'stopped', 'pending']);
+    await expect(workflow.retry(restored.id)).rejects.toMatchObject({ statusCode: 409 });
+    expect(restored.implementation.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'stopped', 'pending']);
+
+    await workflow.close();
+    const restarted = createTestWorkflow(options);
+    cleanup.push(() => restarted.close());
+    await restarted.ready;
+    expect(restarted.list()[0].implementation.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'stopped', 'pending']);
+  });
+
+  test('retries a failed step once and rejects repeated recovery requests', async () => {
+    const { directory, root, worktreeDirectory } = await setupRepository();
+    let clientCount = 0;
+    let finishPlanning!: (value: string) => void;
+    let markRetryPlanningStarted!: () => void;
+    const retryPlanning = new Promise<string>((resolve) => { finishPlanning = resolve; });
+    const retryPromptStarted = new Promise<void>((resolve) => { markRetryPlanningStarted = resolve; });
+    const prompts: string[] = [];
+    const workflow = createTestWorkflow({
+      createClient: () => {
+        const attempt = clientCount++;
+        return attempt === 0
+          ? fakeClient(Promise.resolve('feature/retry-planning'), undefined, {
+            planning: Promise.resolve('{"tasks":[]}'),
+            onPrompt: (prompt) => prompts.push(prompt),
+          })
+          : attempt === 1
+            ? fakeClient(Promise.resolve('unused'), undefined, {
+              planning: retryPlanning,
+              onPrompt: (prompt, session) => {
+                prompts.push(prompt);
+                if (session === 1) markRetryPlanningStarted();
+              },
+            })
+            : fakeClient(Promise.resolve('unused'), undefined, {
+              onPrompt: (prompt) => prompts.push(prompt),
+            });
+      },
+      worktreeDirectory,
+      recoveryDirectory: join(root, 'recovery'),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    await workflow.ready;
+    const run = workflow.start('Retry task planning');
+    await waitFor(() => run.recovery.status === 'failed');
+
+    const retry = workflow.retry(run.id);
+    await retryPromptStarted;
+    await expect(workflow.retry(run.id)).rejects.toMatchObject({ statusCode: 409 });
+    await workflow.close();
+    finishPlanning('{"tasks":["Implement retry support"]}');
+    await retry;
+    await waitFor(() => run.recovery.status === 'stopped' && run.planning.status === 'done');
+    await workflow.flush();
+    await workflow.close();
+    expect(run.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
+
+    const restarted = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('unused'), undefined, {
+        onPrompt: (prompt) => prompts.push(prompt),
+      }),
+      worktreeDirectory,
+      recoveryDirectory: join(root, 'recovery'),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => restarted.close());
+    await restarted.ready;
+    await expect(restarted.retry(run.id)).rejects.toMatchObject({ statusCode: 409 });
+    const resumed = await restarted.resume(run.id);
+    await waitFor(() => resumed.recovery.status === 'completed');
+    expect(resumed.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
+    expect(resumed.planning.status).toBe('done');
+    expect(prompts.filter((prompt) => prompt.includes('Generate one short git branch name')).length).toBe(1);
+    expect(prompts.filter((prompt) => prompt.includes('Define an ordered, request-specific list')).length).toBe(2);
+    await expect(restarted.retry(run.id)).rejects.toMatchObject({ statusCode: 409 });
+  });
+
+  test('resumes a stopped implementation after completed tasks without rerunning them', async () => {
+    const { directory, root, worktreeDirectory } = await setupRepository();
+    let finishFirstTask!: (value: string) => void;
+    let markFirstTaskStarted!: () => void;
+    const firstImplementation = new Promise<string>((resolve) => { finishFirstTask = resolve; });
+    const firstTaskStarted = new Promise<void>((resolve) => { markFirstTaskStarted = resolve; });
+    let clientCount = 0;
+    const prompts: string[] = [];
+    const options = {
+      createClient: () => {
+        const attempt = clientCount++;
+        return attempt === 0
+          ? fakeClient(Promise.resolve('feature/resume-tasks'), firstImplementation, {
+            planning: Promise.resolve('{"tasks":["First implementation step","Second implementation step"]}'),
+            onPrompt: (prompt) => {
+              prompts.push(prompt);
+              if (prompt.includes('Current task:\n1.')) markFirstTaskStarted();
+            },
+          })
+          : fakeClient(Promise.resolve('unused'), undefined, {
+            onPrompt: (prompt) => prompts.push(prompt),
+          });
+      },
+      worktreeDirectory,
+      recoveryDirectory: join(root, 'recovery'),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    };
+    const workflow = createTestWorkflow(options);
+    cleanup.push(() => workflow.close());
+    await workflow.ready;
+    const run = workflow.start('Resume implementation');
+    await firstTaskStarted;
+    await workflow.close();
+    expect(run.implementation.tasks[0].status).toBe('stopped');
+
+    finishFirstTask('{"status":"completed","summary":"First complete","commitMessage":"feat: resume implementation"}');
+    await waitFor(() => run.recovery.status === 'stopped' && run.implementation.tasks[0].status === 'done');
+    await workflow.flush();
+    await workflow.close();
+
+    const restarted = createTestWorkflow(options);
+    cleanup.push(() => restarted.close());
+    await restarted.ready;
+    const resumed = await restarted.resume(run.id);
+    expect(resumed.id).toBe(run.id);
+    await waitFor(() => resumed.recovery.status === 'completed');
+    expect(resumed.implementation.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done']);
+    expect(resumed.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
+    expect(prompts.filter((prompt) => prompt.includes('Current task:\n1.')).length).toBe(1);
+    expect(prompts.filter((prompt) => prompt.includes('Current task:\n2.')).length).toBe(1);
+  });
+
   test('runs implementation only after setup and reports a blocked implementation', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     let finish!: (value: string) => void;
@@ -718,6 +988,37 @@ describe('dev-flow', () => {
     expect((await git('git', ['--git-dir', remote, 'show', 'refs/heads/feature/conflict:shared.txt'])).stdout).toBe('resolved\n');
     expect((await git('git', ['log', '-1', '--format=%B'], { cwd: run.cwd })).stdout)
       .toContain('Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>');
+  });
+
+  test('retries a failed integration step without repeating completed integration work', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    let pushAttempts = 0;
+    let commits = 0;
+    let merges = 0;
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      recoveryDirectory: join(worktreeDirectory, '..', 'recovery'),
+      createClient: () => fakeClient(Promise.resolve('feature/retry-push')),
+      getWorkingDirectory: async () => directory,
+      runGit: async (command: string, args: string[], options: any) => {
+        if (args[0] === 'commit') commits++;
+        if (args[0] === 'merge') merges++;
+        if (args[0] === 'push' && ++pushAttempts === 1) throw new Error('temporary push failure');
+        return git(command, args, options);
+      },
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Retry integration');
+    await waitFor(() => run.recovery.status === 'failed');
+    expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'failed', 'pending', 'pending', 'pending']);
+
+    await workflow.retry(run.id);
+    await waitFor(() => run.recovery.status === 'completed');
+    expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
+    expect(pushAttempts).toBe(2);
+    expect(commits).toBe(1);
+    expect(merges).toBe(1);
   });
 
   test('does not push when the push command fails', async () => {
