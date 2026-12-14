@@ -5,7 +5,7 @@ export const taskPlanningAgent = {
   displayName: 'Task Planning',
   description: 'Turn a Dev Flow request into an ordered implementation task list.',
   ...(model ? { model } : {}),
-  prompt: `Define a concise, ordered list of implementation tasks for the user's request.
-Only analyze the request and produce the task list. Do not edit files, run commands, or implement anything.
-Include only actionable tasks needed by the Implementation agent. Return the tasks as structured output.`,
+  prompt: `Create an ordered, request-specific list of actionable implementation tasks.
+Break the request into clear units of work the Implementation agent can complete one at a time. Order tasks by dependencies and implementation sequence; include necessary investigation, changes, and verification without adding unrelated work.
+Only analyze the request and produce the task list. Do not edit files, run commands, or implement anything. Return the tasks as structured output.`,
 };

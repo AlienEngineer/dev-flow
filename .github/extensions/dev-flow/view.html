@@ -540,8 +540,9 @@
       const setupTasks = run?.tasks || initialTasks;
       const planningTask = run?.planning || initialPlanning;
       const implementationTask = run?.implementation || initialImplementation;
+      const implementationStageTasks = run?.implementation?.tasks?.length ? run.implementation.tasks : [implementationTask];
       const integration = run?.integration || initialIntegration;
-      const currentTasks = [...setupTasks, planningTask, implementationTask, ...integration];
+      const currentTasks = [...setupTasks, planningTask, ...implementationStageTasks, ...integration];
       const completed = currentTasks.filter((task) => task.status === 'done').length;
       const failed = currentTasks.find((task) => task.status === 'failed');
       const running = currentTasks.find((task) => task.status === 'running');
@@ -579,7 +580,7 @@
         : run ? 'Select a task to view its output.' : 'Select a session to view its progress.';
       renderTasks(tasks, setupTasks);
       renderTasks(planningTasks, [planningTask]);
-      renderTasks(implementationTasks, [implementationTask]);
+      renderTasks(implementationTasks, implementationStageTasks);
       renderTasks(integrationTasks, integration);
       renderCost(stageCosts.setup, setupTasks);
       renderCost(stageCosts.planning, [planningTask]);
