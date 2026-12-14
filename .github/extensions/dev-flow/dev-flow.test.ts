@@ -219,7 +219,7 @@ describe('dev-flow', () => {
     expect(page).toContain('.flow { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(4, auto);');
     expect(page).toContain('.repository-agent { grid-column: 1; grid-row: 1; width: min(300px, 100%); }');
     expect(page).toContain('.task-planning-agent { grid-column: 1; grid-row: 2; width: min(300px, calc(100% - 48px)); margin-left: 48px; }');
-    expect(page).toContain('.implementation-agent { grid-column: 1; grid-row: 3; width: min(300px, calc(100% - 96px)); margin-left: 96px; }');
+    expect(page).toContain('.implementation-agent { grid-column: 1; grid-row: 3; width: min(600px, calc(100% - 96px)); margin-left: 96px; }');
     expect(page).not.toContain('Prompt Critique');
     expect(page).not.toContain('critique');
     expect(page.indexOf('<h3>Repository Setup</h3>')).toBeLessThan(page.indexOf('<h3>Task Planning</h3>'));
@@ -227,7 +227,10 @@ describe('dev-flow', () => {
     expect(page.indexOf('<h3>Implementation</h3>')).toBeLessThan(page.indexOf('<h3>Integration</h3>'));
     expect(page).toContain('.integration-agent { grid-column: 1; grid-row: 4; width: min(300px, calc(100% - 144px)); margin-left: 144px; }');
     expect(page).toContain('.task-planning-agent { width: min(300px, calc(100% - 36px)); margin-left: 36px; }');
-    expect(page).toContain('.implementation-agent { width: min(300px, calc(100% - 72px)); margin-left: 72px; }');
+    expect(page).toContain('.implementation-agent { width: min(600px, calc(100% - 72px)); margin-left: 72px; }');
+    expect(page).toContain('.graph-scroll { overflow-x: auto;');
+    expect(page).toContain('@media (max-width: 720px) {');
+    expect(page).toContain('.task button { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; flex: 1; min-width: 0; overflow: hidden;');
     expect(page).toContain('.integration-agent { width: min(300px, calc(100% - 108px)); margin-left: 108px; }');
     expect(page).not.toContain('queue-form');
     expect(page).not.toContain('Add to queue');
