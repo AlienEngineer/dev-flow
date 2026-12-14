@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { registerSession } from './sessions.mjs';
@@ -11,6 +11,7 @@ import { createWorkflow } from './workflow.mjs';
 import { createQueueTool } from './queue-tool.mjs';
 import { integrate } from './integration-agent.mjs';
 import { createProjectInstructions } from './project-instructions.mjs';
+import { updateDevFlow } from './update.mjs';
 
 const git = promisify(execFile);
 
@@ -174,7 +175,8 @@ describe('dev-flow', () => {
     expect(html.status).toBe(200);
     const page = await html.text();
     expect(page).toContain('aria-label="Repository Setup, Implementation, Integration"');
-    expect(page).toContain('<p class="sidebar-version">v0.0.1-alpha</p>');
+    expect(page).toContain('id="update-button"');
+    expect(page).toContain("fetch('update'");
     expect(page).toContain('.flow-links > path { fill: none; stroke: #7a94ba;');
     expect(page).toContain('<path id="entry-link"></path>');
     expect(page).toContain('<path id="exit-link"></path>');
@@ -205,6 +207,55 @@ describe('dev-flow', () => {
     expect(await sessions.json()).toEqual({ sessions: ['session-a'], currentSession: 'session-a' });
     expect((await fetch(new URL('/', url))).status).toBe(404);
     expect((await fetch(url, { method: 'POST' })).status).toBe(405);
+  });
+
+  test('downloads and runs the official installer and removes its temporary directory', async () => {
+    const calls: Array<[string, string[]]> = [];
+    await updateDevFlow(async (command: string, args: string[]) => { calls.push([command, args]); });
+    expect(calls).toHaveLength(2);
+    expect(calls[0][0]).toBe('curl');
+    expect(calls[0][1].slice(0, 2)).toEqual(['-fsSL', 'https://raw.githubusercontent.com/AlienEngineer/dev-flow/main/install.sh']);
+    expect(calls[1]).toEqual(['sh', [calls[0][1][3]]]);
+    await expect(access(dirname(calls[0][1][3]))).rejects.toThrow();
+
+    let script = '';
+    await expect(updateDevFlow(async (_command: string, args: string[]) => {
+      script = args[3];
+      throw Object.assign(new Error('curl failed'), { stderr: 'network unavailable\n' });
+    })).rejects.toThrow('network unavailable');
+    await expect(access(dirname(script))).rejects.toThrow();
+
+    await expect(updateDevFlow(async (command: string, args: string[]) => {
+      if (command === 'curl') { script = args[3]; return; }
+      throw Object.assign(new Error('installer failed'), { stderr: 'permission denied\n' });
+    })).rejects.toThrow('permission denied');
+    await expect(access(dirname(script))).rejects.toThrow();
+  });
+
+  test('protects the update endpoint, prevents concurrent updates, and reports failures', async () => {
+    let resolveUpdate!: () => void;
+    let calls = 0;
+    const server = createServer(async () => [], 'session-a', undefined, async () => [], async () => {
+      calls++;
+      if (calls === 1) await new Promise<void>((resolve) => { resolveUpdate = resolve; });
+      else throw new Error('installer failed');
+    });
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    const headers = { Origin: new URL(url).origin, 'Content-Type': 'application/json' };
+    expect((await fetch(`${url}update`, { method: 'POST', headers: { ...headers, Origin: 'https://example.com' } })).status).toBe(403);
+    expect((await fetch(`${url}update`, { method: 'POST', headers: { Origin: headers.Origin } })).status).toBe(403);
+    expect(calls).toBe(0);
+    const first = fetch(`${url}update`, { method: 'POST', headers });
+    await waitFor(() => calls === 1);
+    expect((await fetch(`${url}update`, { method: 'POST', headers })).status).toBe(409);
+    resolveUpdate();
+    const success = await first;
+    expect(success.status).toBe(200);
+    expect((await success.json()).message).toContain('Restart Copilot CLI');
+    const failure = await fetch(`${url}update`, { method: 'POST', headers });
+    expect(failure.status).toBe(500);
+    expect(await failure.json()).toEqual({ error: 'Update failed: installer failed' });
   });
 
   test('reports registry failures instead of returning an empty session list', async () => {

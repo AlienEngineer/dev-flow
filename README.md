@@ -11,3 +11,5 @@ curl -fsSL https://raw.githubusercontent.com/AlienEngineer/dev-flow/main/install
 ```
 
 The extension provides the Dev Flow tools and dashboard. The `dev-flow` agent routes implementation requests to those tools. After restarting Copilot CLI, select the agent with `/agent dev-flow`.
+
+To update the extension and agent, click the version button in the dashboard sidebar. Restart Copilot CLI after the update completes.

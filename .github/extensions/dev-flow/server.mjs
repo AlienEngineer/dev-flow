@@ -1,14 +1,16 @@
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
+import { updateDevFlow } from './update.mjs';
 
 const html = await readFile(new URL('./view.html', import.meta.url), 'utf8');
 
-export function createServer(listSessions, currentSession, workflow, listSharedRuns = async () => []) {
+export function createServer(listSessions, currentSession, workflow, listSharedRuns = async () => [], update = updateDevFlow) {
   const token = randomBytes(24).toString('hex');
   const base = `/${token}/`;
   let server;
   let opening;
+  let updating = false;
 
   return {
     async open() {
@@ -17,7 +19,26 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
         response.setHeader('Cache-Control', 'no-store');
         response.setHeader('X-Content-Type-Options', 'nosniff');
         response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'");
-        if (request.url === `${base}instructions/open` && request.method === 'POST' && workflow) {
+        if (request.url === `${base}update` && request.method === 'POST') {
+          const origin = `http://127.0.0.1:${server.address().port}`;
+          if (request.headers.origin !== origin || request.headers['content-type'] !== 'application/json') {
+            response.writeHead(403).end();
+            return;
+          }
+          if (updating) {
+            response.writeHead(409, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'An update is already running.' }));
+            return;
+          }
+          updating = true;
+          try {
+            await update();
+            response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ message: 'Update complete. Restart Copilot CLI to load the updated extension and agent.' }));
+          } catch (error) {
+            response.writeHead(500, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: `Update failed: ${error.message}` }));
+          } finally {
+            updating = false;
+          }
+        } else if (request.url === `${base}instructions/open` && request.method === 'POST' && workflow) {
           const origin = `http://127.0.0.1:${server.address().port}`;
           if (request.headers.origin !== origin || request.headers['content-type'] !== 'application/json') {
             response.writeHead(403).end();

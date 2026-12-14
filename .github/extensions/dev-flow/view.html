@@ -16,7 +16,12 @@
     .hint { color: #9baac0; font-size: 12px; line-height: 1.45; }
     .sidebar-hint { margin: 8px 0 16px; }
     .sidebar-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-    .sidebar-version { margin: auto 0 0; padding-top: 24px; color: #71819a; font-size: 11px; }
+    .sidebar-update { margin-top: auto; padding-top: 24px; }
+    .sidebar-version { padding: 6px 8px; color: #b8c8df; font-size: 11px; border: 1px solid #466185; border-radius: 6px; background: #14243b; }
+    .sidebar-version:hover { border-color: #74a9ff; }
+    .sidebar-version:disabled { cursor: wait; opacity: .6; }
+    .update-status { margin: 8px 0 0; color: #9baac0; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+    .update-status.error { color: #ffc2c2; }
     button { font: inherit; color: inherit; cursor: pointer; }
     .sidebar-list button { width: 100%; padding: 10px 12px; text-align: left; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; background: #121a26; border: 1px solid #263449; border-radius: 8px; transition: border-color .15s, background .15s; }
     .sidebar-list button:hover { border-color: #466185; background: #162131; }
@@ -121,7 +126,10 @@
       <p class="hint sidebar-hint">Pick an active session to view its flow.</p>
       <ul id="sessions" class="sidebar-list" aria-label="Active sessions"></ul>
       <p id="error" role="alert" hidden></p>
-      <p class="sidebar-version">v0.0.1-alpha</p>
+      <div class="sidebar-update">
+        <button id="update-button" type="button" class="sidebar-version" aria-label="Update Dev Flow, current version v0.0.1-alpha" title="Update Dev Flow">v0.0.1-alpha</button>
+        <p id="update-status" class="update-status" role="status" aria-live="polite"></p>
+      </div>
     </aside>
     <main>
       <header>
@@ -215,6 +223,27 @@
     const queueForm = document.getElementById('queue-form');
     const queueList = document.getElementById('queue-list');
     const queueStatus = document.getElementById('queue-status');
+    const updateButton = document.getElementById('update-button');
+    const updateStatus = document.getElementById('update-status');
+    updateButton.addEventListener('click', async () => {
+      updateButton.disabled = true;
+      updateStatus.classList.remove('error');
+      updateStatus.textContent = 'Updating Dev Flow...';
+      try {
+        const response = await fetch('update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        updateStatus.textContent = data.message;
+      } catch (failure) {
+        updateStatus.textContent = `Unable to update Dev Flow: ${failure.message}`;
+        updateStatus.classList.add('error');
+      } finally {
+        updateButton.disabled = false;
+      }
+    });
     let selected;
     let selectedRun;
     let selectedTask;
