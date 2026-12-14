@@ -205,6 +205,7 @@ describe('dev-flow', () => {
     expect(page).not.toContain('id="finish-node"');
     expect(page).toContain('const flowResizeObserver = new ResizeObserver');
     expect(page).toContain('.agent.collapsed .agent-header');
+    expect(page).toContain('.agent.collapsed { align-self: center;');
     expect(page).toContain("repositoryAgent.classList.toggle('collapsed', setupStatus === 'pending')");
     expect(page).toContain('.repository-agent { grid-column: 1; grid-row: 1; }');
     expect(page).toContain('.task-planning-agent { grid-column: 3; grid-row: 1; }');
