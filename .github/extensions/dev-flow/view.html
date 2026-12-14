@@ -40,10 +40,6 @@
     .instruction-status.error { color: #ffc2c2; }
     .prompt-queue { padding: 20px; margin: 0 0 24px; border: 1px solid #29374b; border-radius: 12px; background: #151e2b; }
     .prompt-queue h2 { margin: 0 0 8px; font-size: 14px; }
-    .prompt-form { display: grid; gap: 10px; }
-    .prompt-form textarea { width: 100%; min-height: 100px; resize: vertical; padding: 10px; color: #e8edf5; background: #0e1520; border: 1px solid #263449; border-radius: 6px; font: inherit; font-size: 13px; line-height: 1.5; }
-    .prompt-form button { justify-self: start; padding: 8px 12px; border: 1px solid #466185; border-radius: 6px; background: #14243b; }
-    .prompt-form button:disabled { cursor: wait; opacity: .6; }
     #queue-status { min-height: 18px; margin: 0; color: #9baac0; font-size: 12px; }
     #queue-status.error { color: #ffc2c2; }
     .queue-list { display: grid; gap: 8px; margin: 16px 0 0; padding: 0; list-style: none; }
@@ -146,14 +142,8 @@
       </header>
       <p id="instruction-status" class="instruction-status" role="status" aria-live="polite"></p>
       <section class="prompt-queue" aria-labelledby="queue-heading">
-        <h2 id="queue-heading">Prompt queue</h2>
-        <p class="hint">Add multiple requests. Dev Flow runs them one at a time.</p>
-        <form id="queue-form" class="prompt-form">
-          <label class="hint" for="queue-prompt">Prompt</label>
-          <textarea id="queue-prompt" name="prompt" maxlength="10000" required placeholder="Describe the change to implement"></textarea>
-          <button type="submit">Add to queue</button>
-          <p id="queue-status" role="status" aria-live="polite"></p>
-        </form>
+        <h2 id="queue-heading">Things to do</h2>
+        <p id="queue-status" role="status" aria-live="polite"></p>
         <ul id="queue-list" class="queue-list" aria-label="Queued prompts"></ul>
       </section>
       <section class="summary" aria-label="Flow progress">
@@ -267,7 +257,6 @@
     const progressCount = document.getElementById('progress-count');
     const progressBar = document.getElementById('progress-bar');
     const instructionStatus = document.getElementById('instruction-status');
-    const queueForm = document.getElementById('queue-form');
     const queueList = document.getElementById('queue-list');
     const queueStatus = document.getElementById('queue-status');
     const updateButton = document.getElementById('update-button');
@@ -625,31 +614,6 @@
     for (const button of document.querySelectorAll('.instruction-edit')) {
       button.addEventListener('click', () => openInstructions(button.dataset.instructionStep, button));
     }
-    queueForm.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const button = queueForm.querySelector('button[type="submit"]');
-      const prompt = queueForm.elements.namedItem('prompt').value;
-      button.disabled = true;
-      queueStatus.classList.remove('error');
-      queueStatus.textContent = 'Adding prompt...';
-      try {
-        const response = await fetch('queue', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt }),
-        });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-        queueForm.reset();
-        queueStatus.textContent = 'Prompt added to the queue.';
-        await refresh();
-      } catch (failure) {
-        queueStatus.textContent = `Unable to add prompt: ${failure.message}`;
-        queueStatus.classList.add('error');
-      } finally {
-        button.disabled = false;
-      }
-    });
     refresh();
     setInterval(refresh, 1000);
   </script>

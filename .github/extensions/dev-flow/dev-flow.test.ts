@@ -221,7 +221,10 @@ describe('dev-flow', () => {
     expect(page.indexOf('<h3>Task Planning</h3>')).toBeLessThan(page.indexOf('<h3>Implementation</h3>'));
     expect(page.indexOf('<h3>Implementation</h3>')).toBeLessThan(page.indexOf('<h3>Integration</h3>'));
     expect(page).toContain('.integration-agent { grid-column: 7; grid-row: 1; }');
-    expect(page).toContain('id="queue-form"');
+    expect(page).not.toContain('queue-form');
+    expect(page).not.toContain('Add to queue');
+    expect(page).not.toContain('Describe the change to implement');
+    expect(page).toContain('<h2 id="queue-heading">Things to do</h2>');
     expect(page).toContain('data-instruction-step="setup"');
     expect(page).toContain('data-instruction-step="planning"');
     expect(page).toContain('data-instruction-step="implementation"');
@@ -232,7 +235,6 @@ describe('dev-flow', () => {
     expect(page).toContain('id="queue-list"');
     expect(page).toContain('queue-actions');
     expect(page).toContain('updateQueue(entry, action)');
-    expect(page).toContain('Dev Flow runs them one at a time.');
     const sessions = await fetch(`${url}sessions`);
     expect(await sessions.json()).toEqual({ sessions: ['session-a'], currentSession: 'session-a' });
     expect((await fetch(new URL('/', url))).status).toBe(404);
