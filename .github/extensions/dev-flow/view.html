@@ -160,7 +160,12 @@
       <div class="graph-scroll" tabindex="0" aria-label="Scrollable agent flow diagram">
         <div class="flow" aria-label="Repository Setup, Implementation, Integration">
           <svg class="flow-links" aria-hidden="true">
-            <path id="setup-link"></path><path id="implementation-link"></path>
+            <defs>
+              <marker id="flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#7a94ba"></path>
+              </marker>
+            </defs>
+            <path id="setup-link" marker-end="url(#flow-arrow)"></path><path id="implementation-link"></path>
           </svg>
           <div class="agent repository-agent">
             <div class="agent-header">
