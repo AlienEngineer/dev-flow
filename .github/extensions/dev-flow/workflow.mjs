@@ -4,6 +4,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { implementationAgent } from './implementation-agent.mjs';
+import { taskPlanningAgent } from './task-planning-agent.mjs';
 import { integrate } from './integration-agent.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -132,6 +133,41 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
       if (actual !== name) throw new Error(`Expected branch ${name}, but current branch is ${actual || '(detached)'}.`);
       branch.finishedAt = now();
       branch.status = 'done';
+      current = run.planning;
+      current.startedAt = now();
+      current.status = 'running';
+      if (closed) throw new Error('Dev Flow is shutting down.');
+      const planningSession = await client.createSession({
+        sessionId: randomUUID(),
+        name: 'Dev Flow task planning',
+        workingDirectory: worktree,
+        agent: taskPlanningAgent.name,
+        customAgents: [taskPlanningAgent],
+        availableTools: [],
+        streaming: true,
+      });
+      current.sessionId = planningSession.sessionId;
+      const planningResponse = await planningSession.sendAndWait({
+        prompt: `Define implementation tasks for the following request. Return only an ordered list of actionable tasks; do not implement them.${instructions.planning ? `\n\nProject-specific task-planning instructions:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
+        responseSchema: {
+          type: 'object',
+          properties: {
+            tasks: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20 },
+          },
+          required: ['tasks'],
+          additionalProperties: false,
+        },
+      }, 120000);
+      const planned = JSON.parse(planningResponse?.data?.content ?? '');
+      if (!planned || typeof planned !== 'object' || Array.isArray(planned) ||
+          !Array.isArray(planned.tasks) || planned.tasks.length < 1 || planned.tasks.length > 20 ||
+          planned.tasks.some((task) => typeof task !== 'string' || !task.trim() || task.length > 500)) {
+        throw new Error('Task planning agent returned an invalid task list.');
+      }
+      run.planning.tasks = planned.tasks.map((task) => task.trim());
+      current.output += run.planning.tasks.map((task, index) => `${index + 1}. ${task}`).join('\n');
+      current.finishedAt = now();
+      current.status = 'done';
       current = run.implementation;
       current.startedAt = now();
       current.status = 'running';
@@ -187,7 +223,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         if (result.status !== 'completed') throw new Error(`Implementation blocked: ${result.summary}`);
         return result;
       }
-      const result = await implement(`Implement the following request in ${worktree} on branch ${name}:${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\n${prompt}`);
+      const result = await implement(`Implement the following request in ${worktree} on branch ${name}. Complete the planned tasks in order:${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nRequest:\n${prompt}\n\nImplementation tasks:\n${run.planning.tasks.map((task, index) => `${index + 1}. ${task}`).join('\n')}`);
       current.finishedAt = now();
       current.status = 'done';
       current = run.integration[0];
@@ -254,6 +290,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         { id: 'pull', label: 'Pull from default branch', status: 'pending', output: '', startedAt: null, finishedAt: null },
         { id: 'branch', label: 'Create branch and worktree', status: 'pending', output: '', startedAt: null, finishedAt: null },
       ],
+      planning: { id: 'planning', label: 'Define tasks from prompt', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null, tasks: [] },
       implementation: { id: 'implementation', label: 'Implement request', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null },
       integration: [
         { id: 'commit', label: 'Commit changes', status: 'pending', output: '', startedAt: null, finishedAt: null },
@@ -289,7 +326,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         const { run, completion } = launch(item.prompt);
         item.runId = run.id;
         await completion;
-        const tasks = [...run.tasks, run.implementation, ...run.integration];
+        const tasks = [...run.tasks, run.planning, run.implementation, ...run.integration];
         item.status = tasks.some((task) => task.status === 'failed') ? 'failed'
           : tasks.some((task) => task.status === 'blocked') ? 'blocked' : 'done';
       }

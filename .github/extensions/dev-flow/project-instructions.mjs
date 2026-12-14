@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { access, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-const instructionSteps = Object.freeze(['setup', 'implementation', 'integration']);
+const instructionSteps = Object.freeze(['setup', 'planning', 'implementation', 'integration']);
 const MAX_INSTRUCTION_LENGTH = 10000;
 
 async function openInEditor(filePath, cwd) {

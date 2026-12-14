@@ -65,10 +65,13 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
   onImplement?: (directory: string) => Promise<void>;
   onConflict?: (directory: string) => Promise<void>;
   onPrompt?: (prompt: string, session: number) => void;
+  planning?: Promise<string>;
+  onSession?: (config: { agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }) => void;
 } = {}) {
   let count = 0;
   return {
-    async createSession(config: { workingDirectory: string; agent?: string | { name: string } }) {
+    async createSession(config: { workingDirectory: string; agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }) {
+      options.onSession?.(config);
       count++;
       const current = count;
       let sends = 0;
@@ -79,6 +82,9 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
         async sendAndWait(request: { prompt: string }) {
           options.onPrompt?.(request.prompt, current);
           const agentName = typeof config.agent === 'string' ? config.agent : config.agent?.name;
+          if (agentName === 'df-task-planner') {
+            return { data: { content: await (options.planning ?? Promise.resolve('{"tasks":["Add greeting support"]}')) } };
+          }
           if (agentName !== 'df-implementer') return { data: { content: await response } };
           sends++;
           handlers.get('tool.execution_start')?.({ data: { toolName: 'edit', arguments: { path: 'example' } } });
@@ -140,20 +146,29 @@ describe('dev-flow', () => {
       getWorkingDirectory: async () => cwd,
       openFile: async (filePath, workingDirectory) => { opened.push({ filePath, cwd: workingDirectory }); },
     });
-    expect(await store.read()).toEqual({ setup: '', implementation: '', integration: '' });
+    expect(await store.read()).toEqual({ setup: '', planning: '', implementation: '', integration: '' });
 
     const instructionDirectory = join(projectA, '.github', 'agent-instructions');
     await mkdir(instructionDirectory, { recursive: true });
     await writeFile(join(instructionDirectory, 'dev-flow-implementation.md'), 'Keep compatibility.\n');
-    expect(await store.read()).toEqual({ setup: '', implementation: 'Keep compatibility.\n', integration: '' });
+    expect(await store.read()).toEqual({ setup: '', planning: '', implementation: 'Keep compatibility.\n', integration: '' });
+    expect(await store.open('planning')).toMatchObject({
+      step: 'planning',
+      relativePath: '.github/agent-instructions/dev-flow-planning.md',
+      existed: false,
+    });
     expect(await store.open('setup')).toMatchObject({
       step: 'setup',
       relativePath: '.github/agent-instructions/dev-flow-setup.md',
       existed: false,
     });
     expect(await readFile(join(instructionDirectory, 'dev-flow-setup.md'), 'utf8')).toBe('');
+    expect(await readFile(join(instructionDirectory, 'dev-flow-planning.md'), 'utf8')).toBe('');
     const projectRoot = await realpath(projectA);
-    expect(opened).toEqual([{ filePath: join(projectRoot, '.github', 'agent-instructions', 'dev-flow-setup.md'), cwd: projectRoot }]);
+    expect(opened).toEqual([
+      { filePath: join(projectRoot, '.github', 'agent-instructions', 'dev-flow-planning.md'), cwd: projectRoot },
+      { filePath: join(projectRoot, '.github', 'agent-instructions', 'dev-flow-setup.md'), cwd: projectRoot },
+    ]);
 
     await writeFile(join(instructionDirectory, 'dev-flow-setup.md'), 'Keep the existing file.\n');
     expect((await store.open('setup')).existed).toBe(true);
@@ -161,7 +176,7 @@ describe('dev-flow', () => {
     await expect(store.open('unknown')).rejects.toMatchObject({ statusCode: 400 });
 
     cwd = projectB;
-    expect(await store.read()).toEqual({ setup: '', implementation: '', integration: '' });
+    expect(await store.read()).toEqual({ setup: '', planning: '', implementation: '', integration: '' });
   });
 
   test('serves the static flow and live session list at a private URL', async () => {
@@ -174,14 +189,15 @@ describe('dev-flow', () => {
     const html = await fetch(url);
     expect(html.status).toBe(200);
     const page = await html.text();
-    expect(page).toContain('aria-label="Repository Setup, Implementation, Integration"');
+    expect(page).toContain('aria-label="Repository Setup, Task Planning, Implementation, Integration"');
     expect(page).toContain('id="update-button"');
     expect(page).toContain("fetch('update'");
     expect(page).toContain('.flow-links > path { fill: none; stroke: #7a94ba;');
     expect(page).toContain('id="setup-link" marker-end="url(#flow-arrow)"');
     expect(page).toContain('id="implementation-link" marker-end="url(#flow-arrow)"');
     expect(page).toContain('<marker id="flow-arrow"');
-    expect(page).toContain("['setup-link', setupRight, point(nodes.implementation, 'left')]");
+    expect(page).toContain("['setup-link', setupRight, point(nodes.planning, 'left')]");
+    expect(page).toContain("['planning-link', planningRight, point(nodes.implementation, 'left')]");
     expect(page).toContain("['implementation-link', implementationRight, point(nodes.integration, 'left')]");
     expect(page).not.toContain('entry-link');
     expect(page).not.toContain('exit-link');
@@ -191,14 +207,17 @@ describe('dev-flow', () => {
     expect(page).toContain('.agent.collapsed .agent-header');
     expect(page).toContain("repositoryAgent.classList.toggle('collapsed', setupStatus === 'pending')");
     expect(page).toContain('.repository-agent { grid-column: 1; grid-row: 1; }');
-    expect(page).toContain('.implementation-agent { grid-column: 3; grid-row: 1; }');
+    expect(page).toContain('.task-planning-agent { grid-column: 3; grid-row: 1; }');
+    expect(page).toContain('.implementation-agent { grid-column: 5; grid-row: 1; }');
     expect(page).not.toContain('Prompt Critique');
     expect(page).not.toContain('critique');
-    expect(page.indexOf('<h3>Repository Setup</h3>')).toBeLessThan(page.indexOf('<h3>Implementation</h3>'));
+    expect(page.indexOf('<h3>Repository Setup</h3>')).toBeLessThan(page.indexOf('<h3>Task Planning</h3>'));
+    expect(page.indexOf('<h3>Task Planning</h3>')).toBeLessThan(page.indexOf('<h3>Implementation</h3>'));
     expect(page.indexOf('<h3>Implementation</h3>')).toBeLessThan(page.indexOf('<h3>Integration</h3>'));
-    expect(page).toContain('.integration-agent { grid-column: 5; grid-row: 1; }');
+    expect(page).toContain('.integration-agent { grid-column: 7; grid-row: 1; }');
     expect(page).toContain('id="queue-form"');
     expect(page).toContain('data-instruction-step="setup"');
+    expect(page).toContain('data-instruction-step="planning"');
     expect(page).toContain('data-instruction-step="implementation"');
     expect(page).toContain('data-instruction-step="integration"');
     expect(page).toContain("fetch('instructions/open'");
@@ -372,11 +391,12 @@ describe('dev-flow', () => {
     let time = 1000;
     const name = new Promise<string>((resolve) => { resolveName = resolve; });
     const prompts: string[] = [];
+    const sessions: Array<{ agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }> = [];
     const workflow = createTestWorkflow({
-      createClient: () => fakeClient(name, undefined, { onPrompt: (prompt) => prompts.push(prompt) }),
+      createClient: () => fakeClient(name, undefined, { onPrompt: (prompt) => prompts.push(prompt), onSession: (config) => sessions.push(config) }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
-      getProjectInstructions: async () => ({ setup: 'Use the feature prefix.', implementation: "Follow this project's conventions.", integration: '' }),
+      getProjectInstructions: async () => ({ setup: 'Use the feature prefix.', planning: 'Keep the task list focused.', implementation: "Follow this project's conventions.", integration: '' }),
       onError: (error: Error) => { throw error; },
       now: () => time,
     });
@@ -404,7 +424,10 @@ describe('dev-flow', () => {
     expect(run.tasks[0].output).toContain('feature/add-login');
     expect(prompts[0]).toContain('Generate one short git branch name');
     expect(prompts[0]).toContain('Request:\nAdd login');
-    expect(prompts[1]).toContain("Follow this project's conventions.");
+    expect(prompts[1]).toContain('Keep the task list focused.');
+    expect(prompts[2]).toContain("Follow this project's conventions.");
+    expect(prompts[2]).toContain('1. Add greeting support');
+    expect(run.planning).toMatchObject({ status: 'done', tasks: ['Add greeting support'] });
     expect(run.tasks[1].output).toContain('refs/remotes/origin/main');
     expect(run.tasks[2].output).toContain('git worktree add -b feature/add-login');
     expect((await git('git', ['branch', '--show-current'], { cwd: directory })).stdout.trim()).toBe('main');
@@ -416,7 +439,8 @@ describe('dev-flow', () => {
     expect((await git('git', ['log', '-1', '--format=%B'], { cwd: run.cwd })).stdout)
       .toContain('Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>');
     expect(run.implementation.output).toContain('File updated');
-    expect(run.implementation.sessionId).toBe('fake-2');
+    expect(run.implementation.sessionId).toBe('fake-3');
+    expect(sessions[1]).toMatchObject({ agent: 'df-task-planner', customAgents: [{ name: 'df-task-planner' }], availableTools: [] });
   });
 
   test('rejects invalid names and shows git failures without completing the task', async () => {
@@ -448,6 +472,25 @@ describe('dev-flow', () => {
     expect(duplicate.tasks[0].status).toBe('done');
     expect(duplicate.tasks[2].output).toContain('already exists');
     expect(duplicate.implementation.status).toBe('pending');
+  });
+
+  test('does not start implementation when task planning returns an invalid task list', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/invalid-plan'), undefined, {
+        planning: Promise.resolve('{"tasks":[]}'),
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Implement the request');
+    await waitFor(() => run.planning.status === 'failed');
+    expect(run.planning.output).toContain('invalid task list');
+    expect(run.implementation.status).toBe('pending');
+    expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
   });
 
   test('runs implementation only after setup and reports a blocked implementation', async () => {
@@ -612,7 +655,7 @@ describe('dev-flow', () => {
         },
       }),
       getWorkingDirectory: async () => directory,
-      getProjectInstructions: async () => ({ setup: '', implementation: '', integration: 'Preserve the remote release notes.' }),
+      getProjectInstructions: async () => ({ setup: '', planning: '', implementation: '', integration: 'Preserve the remote release notes.' }),
       onError: (error: Error) => { throw error; },
     });
     cleanup.push(() => workflow.close());
@@ -696,7 +739,7 @@ describe('dev-flow', () => {
 
 
   test('opens project instruction Markdown files through same-origin requests', async () => {
-    const value = { setup: '', implementation: '', integration: '' };
+    const value = { setup: '', planning: '', implementation: '', integration: '' };
     const opened: string[] = [];
     const workflow = {
       instructions: async () => value,
@@ -719,6 +762,9 @@ describe('dev-flow', () => {
     expect(opened).toEqual([]);
     expect((await open(new URL(url).origin, { step: 'not-a-step' })).status).toBe(400);
     expect(opened).toEqual([]);
+    const planningResponse = await open(new URL(url).origin, { step: 'planning' });
+    expect(planningResponse.status).toBe(200);
+    expect((await planningResponse.json()).relativePath).toBe('.github/agent-instructions/dev-flow-planning.md');
     const response = await open(new URL(url).origin, { step: 'implementation' });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
@@ -727,7 +773,7 @@ describe('dev-flow', () => {
       existed: false,
       cwd: '/repo',
     });
-    expect(opened).toEqual(['implementation']);
+    expect(opened).toEqual(['planning', 'implementation']);
   });
 
   test('accepts multiple same-origin queue submissions and lists queue state', async () => {

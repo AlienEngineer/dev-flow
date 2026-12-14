@@ -68,12 +68,13 @@
     .section-heading h2 { margin: 0; font-size: 14px; }
     .section-heading p { margin: 0; }
     .graph-scroll { overflow-x: auto; border: 1px solid #263449; border-radius: 12px; background: #0e1520; }
-    .flow { position: relative; display: grid; grid-template-columns: 300px 44px 300px 44px 300px; grid-template-rows: auto; align-content: center; justify-content: center; width: max-content; min-width: 100%; min-height: 300px; padding: 32px 24px; }
+    .flow { position: relative; display: grid; grid-template-columns: 300px 44px 300px 44px 300px 44px 300px; grid-template-rows: auto; align-content: center; justify-content: center; width: max-content; min-width: 100%; min-height: 300px; padding: 32px 24px; }
     .flow-links { position: absolute; z-index: 0; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
     .flow-links > path { fill: none; stroke: #7a94ba; stroke-width: 2; }
     .repository-agent { grid-column: 1; grid-row: 1; }
-    .implementation-agent { grid-column: 3; grid-row: 1; }
-    .integration-agent { grid-column: 5; grid-row: 1; }
+    .task-planning-agent { grid-column: 3; grid-row: 1; }
+    .implementation-agent { grid-column: 5; grid-row: 1; }
+    .integration-agent { grid-column: 7; grid-row: 1; }
     .agent { position: relative; z-index: 1; width: 300px; padding: 16px; border: 1px solid #263449; border-radius: 8px; background: #121a26; }
     .agent-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
     .agent-header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
@@ -135,7 +136,7 @@
       <header>
         <div class="eyebrow">COPILOT DEV FLOW</div>
         <div class="heading"><h1>Development flow</h1><span id="connection" class="connection">Connecting</span></div>
-        <p class="subtitle">Follow repository setup, implementation, and integration as work progresses.</p>
+        <p class="subtitle">Follow repository setup, task planning, implementation, and integration as work progresses.</p>
         <div class="context"><span id="selection">Select a session.</span></div>
         <p class="hint">Project instructions are Markdown files in <code>.github/agent-instructions/</code>; commit changes before starting a flow.</p>
       </header>
@@ -152,20 +153,20 @@
         <ul id="queue-list" class="queue-list" aria-label="Queued prompts"></ul>
       </section>
       <section class="summary" aria-label="Flow progress">
-        <div class="summary-heading"><strong id="progress-label">Waiting for task activity</strong><span id="progress-count" class="summary-count">0 / 10 tasks</span></div>
+        <div class="summary-heading"><strong id="progress-label">Waiting for task activity</strong><span id="progress-count" class="summary-count">0 / 11 tasks</span></div>
         <p id="progress-detail">Select a session to view its progress.</p>
         <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
       </section>
       <div class="section-heading"><h2>Agent flow</h2><p class="hint">Select a task to view its output</p></div>
       <div class="graph-scroll" tabindex="0" aria-label="Scrollable agent flow diagram">
-        <div class="flow" aria-label="Repository Setup, Implementation, Integration">
+        <div class="flow" aria-label="Repository Setup, Task Planning, Implementation, Integration">
           <svg class="flow-links" aria-hidden="true">
             <defs>
               <marker id="flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
                 <path d="M 0 0 L 10 5 L 0 10 z" fill="#7a94ba"></path>
               </marker>
             </defs>
-            <path id="setup-link" marker-end="url(#flow-arrow)"></path><path id="implementation-link" marker-end="url(#flow-arrow)"></path>
+            <path id="setup-link" marker-end="url(#flow-arrow)"></path><path id="planning-link" marker-end="url(#flow-arrow)"></path><path id="implementation-link" marker-end="url(#flow-arrow)"></path>
           </svg>
           <div class="agent repository-agent">
             <div class="agent-header">
@@ -175,9 +176,17 @@
             <p class="tasks-label">Tasks</p>
             <div id="tasks" class="agent-tasks"></div>
           </div>
+          <div class="agent task-planning-agent">
+            <div class="agent-header">
+              <div><span class="agent-number">02</span><h3>Task Planning</h3><p class="agent-label">task planning agent</p></div>
+              <div class="agent-header-actions"><span id="planning-status" class="status">Pending</span><button type="button" class="instruction-edit" data-instruction-step="planning" aria-label="Edit Task planning instructions" title="Open .github/agent-instructions/dev-flow-planning.md">Edit .md</button></div>
+            </div>
+            <p class="tasks-label">Tasks</p>
+            <div id="planning-tasks" class="agent-tasks"></div>
+          </div>
           <div class="agent implementation-agent">
             <div class="agent-header">
-              <div><span class="agent-number">02</span><h3>Implementation</h3><p class="agent-label">implementation agent</p></div>
+              <div><span class="agent-number">03</span><h3>Implementation</h3><p class="agent-label">implementation agent</p></div>
               <div class="agent-header-actions"><span id="implementation-status" class="status">Pending</span><button type="button" class="instruction-edit" data-instruction-step="implementation" aria-label="Edit Implementation instructions" title="Open .github/agent-instructions/dev-flow-implementation.md">Edit .md</button></div>
             </div>
             <p class="tasks-label">Tasks</p>
@@ -185,7 +194,7 @@
           </div>
           <div class="agent integration-agent">
             <div class="agent-header">
-              <div><span class="agent-number">03</span><h3>Integration</h3><p class="agent-label">integration agent</p></div>
+              <div><span class="agent-number">04</span><h3>Integration</h3><p class="agent-label">integration agent</p></div>
               <div class="agent-header-actions"><span id="integration-status" class="status">Pending</span><button type="button" class="instruction-edit" data-instruction-step="integration" aria-label="Edit Integration instructions" title="Open .github/agent-instructions/dev-flow-integration.md">Edit .md</button></div>
             </div>
             <p class="tasks-label">Tasks</p>
@@ -205,6 +214,7 @@
     const selection = document.getElementById('selection');
     const error = document.getElementById('error');
     const tasks = document.getElementById('tasks');
+    const planningTasks = document.getElementById('planning-tasks');
     const implementationTasks = document.getElementById('implementation-tasks');
     const integrationTasks = document.getElementById('integration-tasks');
     const details = document.getElementById('details');
@@ -213,9 +223,11 @@
     const connection = document.getElementById('connection');
     const sessionCount = document.getElementById('session-count');
     const agentStatus = document.getElementById('agent-status');
+    const planningStatus = document.getElementById('planning-status');
     const implementationStatus = document.getElementById('implementation-status');
     const integrationStatus = document.getElementById('integration-status');
     const repositoryAgent = document.querySelector('.repository-agent');
+    const taskPlanningAgent = document.querySelector('.task-planning-agent');
     const implementationAgent = document.querySelector('.implementation-agent');
     const integrationAgent = document.querySelector('.integration-agent');
     const flow = document.querySelector('.flow');
@@ -261,6 +273,7 @@
       { id: 'pull', label: 'Pull from default branch', status: 'pending', output: '' },
       { id: 'branch', label: 'Create branch and worktree', status: 'pending', output: '' },
     ];
+    const initialPlanning = { id: 'planning', label: 'Define tasks from prompt', status: 'pending', output: '' };
     const initialImplementation = { id: 'implementation', label: 'Implement request', status: 'pending', output: '' };
     const initialIntegration = [
       { id: 'commit', label: 'Commit changes', status: 'pending', output: '' },
@@ -412,13 +425,14 @@
       return stageTasks.length && stageTasks.every((task) => task.status === 'done') ? 'done' : 'pending';
     }
     function isRunFinished(run) {
-      return ['done', 'failed', 'blocked'].includes(stageStatus([...run.tasks, run.implementation, ...run.integration]));
+      return ['done', 'failed', 'blocked'].includes(stageStatus([...run.tasks, run.planning, run.implementation, ...run.integration]));
     }
     function drawFlowLinks() {
       const bounds = flow.getBoundingClientRect();
       flowLinks.setAttribute('viewBox', `0 0 ${flow.clientWidth} ${flow.clientHeight}`);
       const nodes = {
         setup: repositoryAgent,
+        planning: taskPlanningAgent,
         implementation: implementationAgent,
         integration: integrationAgent,
       };
@@ -430,9 +444,11 @@
         };
       };
       const setupRight = point(nodes.setup, 'right');
+      const planningRight = point(nodes.planning, 'right');
       const implementationRight = point(nodes.implementation, 'right');
       const links = [
-        ['setup-link', setupRight, point(nodes.implementation, 'left')],
+        ['setup-link', setupRight, point(nodes.planning, 'left')],
+        ['planning-link', planningRight, point(nodes.implementation, 'left')],
         ['implementation-link', implementationRight, point(nodes.integration, 'left')],
       ];
       for (const [id, start, end] of links) {
@@ -440,7 +456,7 @@
       }
     }
     const flowResizeObserver = new ResizeObserver(() => requestAnimationFrame(drawFlowLinks));
-    for (const node of [flow, repositoryAgent, implementationAgent, integrationAgent]) flowResizeObserver.observe(node);
+    for (const node of [flow, repositoryAgent, taskPlanningAgent, implementationAgent, integrationAgent]) flowResizeObserver.observe(node);
     function renderTasks(container, stageTasks) {
       const key = JSON.stringify(stageTasks.map(({ id, status }) => [id, status, selectedTask === id]));
       if (container.dataset.status !== key) {
@@ -485,21 +501,26 @@
         button.setAttribute('aria-pressed', String(run ? button.dataset.runId === selectedRun : button.dataset.sessionId === selected));
       }
       const setupTasks = run?.tasks || initialTasks;
+      const planningTask = run?.planning || initialPlanning;
       const implementationTask = run?.implementation || initialImplementation;
       const integration = run?.integration || initialIntegration;
-      const currentTasks = [...setupTasks, implementationTask, ...integration];
+      const currentTasks = [...setupTasks, planningTask, implementationTask, ...integration];
       const completed = currentTasks.filter((task) => task.status === 'done').length;
       const failed = currentTasks.find((task) => task.status === 'failed');
       const running = currentTasks.find((task) => task.status === 'running');
       const status = stageStatus(currentTasks);
       const setupStatus = stageStatus(setupTasks);
+      const planStatus = stageStatus([planningTask]);
       const implStatus = stageStatus([implementationTask]);
       const integrationState = stageStatus(integration);
       repositoryAgent.classList.toggle('collapsed', setupStatus === 'pending');
+      taskPlanningAgent.classList.toggle('collapsed', planStatus === 'pending');
       implementationAgent.classList.toggle('collapsed', implStatus === 'pending');
       integrationAgent.classList.toggle('collapsed', integrationState === 'pending');
       agentStatus.className = `status ${setupStatus}`;
       agentStatus.textContent = setupStatus === 'done' ? 'Complete' : setupStatus;
+      planningStatus.className = `status ${planStatus}`;
+      planningStatus.textContent = planStatus === 'done' ? 'Complete' : planStatus;
       implementationStatus.className = `status ${implStatus}`;
       implementationStatus.textContent = implStatus === 'done' ? 'Complete' : implStatus;
       integrationStatus.className = `status ${integrationState}`;
@@ -520,6 +541,7 @@
         : running ? `${running.label} is running.`
         : run ? 'Select a task to view its output.' : 'Select a session to view its progress.';
       renderTasks(tasks, setupTasks);
+      renderTasks(planningTasks, [planningTask]);
       renderTasks(implementationTasks, [implementationTask]);
       renderTasks(integrationTasks, integration);
       drawFlowLinks();

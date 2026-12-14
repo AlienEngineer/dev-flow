@@ -12,4 +12,6 @@ curl -fsSL https://raw.githubusercontent.com/AlienEngineer/dev-flow/main/install
 
 The extension provides the Dev Flow tools and dashboard. The `dev-flow` agent routes implementation requests to those tools. After restarting Copilot CLI, select the agent with `/agent dev-flow`.
 
+The workflow runs Repository Setup, Task Planning, Implementation, then Integration. Task Planning has one task, `Define tasks from prompt`, and passes its ordered task list to Implementation. To choose the planner model, set `DEV_FLOW_TASK_PLANNER_MODEL` to a model ID supported by Copilot CLI before starting it; if unset, the planner uses the CLI's default model.
+
 To update the extension and agent, click the version button in the dashboard sidebar. Restart Copilot CLI after the update completes.
