@@ -291,7 +291,8 @@
           selected = data.sessions.includes(data.currentSession) ? data.currentSession : data.sessions[0];
         }
         const newRun = runs.find((run) => run.ownerSessionId === data.currentSession && !previousRunIds.has(run.id));
-        if (newRun && !selectedRun && selected === data.currentSession) {
+        const selectedRunEntry = runs.find((run) => run.id === selectedRun);
+        if (newRun && (!selectedRunEntry || isRunFinished(selectedRunEntry)) && selected === data.currentSession) {
           selectedRun = newRun.id;
           selectedTask = undefined;
         }
@@ -409,6 +410,9 @@
       if (stageTasks.some((task) => task.status === 'waiting')) return 'waiting';
       if (stageTasks.some((task) => task.status === 'running')) return 'running';
       return stageTasks.length && stageTasks.every((task) => task.status === 'done') ? 'done' : 'pending';
+    }
+    function isRunFinished(run) {
+      return ['done', 'failed', 'blocked'].includes(stageStatus([...run.tasks, run.implementation, ...run.integration]));
     }
     function drawFlowLinks() {
       const bounds = flow.getBoundingClientRect();
