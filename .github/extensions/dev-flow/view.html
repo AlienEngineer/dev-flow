@@ -110,6 +110,12 @@
     .details h2 { margin: 8px 0 0; font-size: 14px; }
     pre { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 14px 0 0; padding: 14px; color: #b8c8df; background: #0e1520; border: 1px solid #263449; border-radius: 8px; font-size: 12px; line-height: 1.6; }
     #error { margin: 14px 0 0; color: #ffc2c2; font-size: 12px; overflow-wrap: anywhere; }
+    .recovery-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    .recovery-controls[hidden] { display: none; }
+    .recovery-controls button { padding: 7px 10px; border: 1px solid #466185; border-radius: 6px; background: #14243b; font-size: 12px; }
+    .recovery-controls button:disabled { cursor: wait; opacity: .6; }
+    #recovery-status { margin: 0; color: #9baac0; font-size: 12px; }
+    #recovery-status.error { color: #ffc2c2; }
     @media (max-width: 720px) {
       .layout { flex-direction: column; }
       .sidebar { position: static; width: 100%; height: auto; flex: none; border-right: 0; border-bottom: 1px solid #263449; }
@@ -153,6 +159,10 @@
         <div class="summary-heading"><strong id="progress-label">Waiting for task activity</strong><span id="progress-count" class="summary-count">0 / 11 tasks</span></div>
         <p id="progress-detail">Select a session to view its progress.</p>
         <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
+        <div id="recovery-controls" class="recovery-controls" hidden>
+          <button id="recovery-button" type="button"></button>
+          <p id="recovery-status" role="status" aria-live="polite"></p>
+        </div>
       </section>
       <div class="section-heading"><h2>Agent flow</h2><p class="hint">Select a task to view its output</p></div>
       <div class="graph-scroll" tabindex="0" aria-label="Scrollable agent flow diagram">
@@ -259,6 +269,9 @@
     const progressDetail = document.getElementById('progress-detail');
     const progressCount = document.getElementById('progress-count');
     const progressBar = document.getElementById('progress-bar');
+    const recoveryControls = document.getElementById('recovery-controls');
+    const recoveryButton = document.getElementById('recovery-button');
+    const recoveryStatus = document.getElementById('recovery-status');
     const instructionStatus = document.getElementById('instruction-status');
     const queueList = document.getElementById('queue-list');
     const queueStatus = document.getElementById('queue-status');
@@ -286,6 +299,7 @@
     let selected;
     let selectedRun;
     let selectedTask;
+    let recoveryMessageRunId;
     let currentSessionId;
     let runs = [];
     let queuedPrompts = [];
@@ -531,6 +545,18 @@
     }
     function renderSelection() {
       const run = runs.find((entry) => entry.id === selectedRun);
+      if (recoveryMessageRunId !== run?.id) {
+        recoveryMessageRunId = run?.id;
+        recoveryStatus.textContent = '';
+        recoveryStatus.classList.remove('error');
+      }
+      const recoveryAction = run?.recovery?.status === 'failed' ? 'retry'
+        : run?.recovery?.status === 'stopped' ? 'resume' : undefined;
+      recoveryButton.hidden = !recoveryAction;
+      recoveryButton.dataset.action = recoveryAction || '';
+      recoveryButton.textContent = recoveryAction === 'retry' ? 'Retry failed flow' : 'Resume stopped flow';
+      recoveryButton.setAttribute('aria-label', recoveryAction === 'retry' ? 'Retry failed flow' : 'Resume stopped flow');
+      recoveryControls.hidden = !recoveryAction && !recoveryStatus.textContent;
       selection.textContent = run
         ? `Session: ${run.id}${run.cwd ? ` · ${run.cwd}` : ''}`
         : selected ? `Session: ${selected}` : 'No active sessions reporting.';
@@ -594,6 +620,32 @@
         detailsOutput.textContent = task.output || 'No output yet.';
       }
     }
+    async function recoverRun(action) {
+      const run = runs.find((entry) => entry.id === selectedRun);
+      const expectedState = action === 'retry' ? 'failed' : 'stopped';
+      if (!run || run.recovery?.status !== expectedState) return;
+      recoveryButton.disabled = true;
+      recoveryStatus.classList.remove('error');
+      recoveryStatus.textContent = action === 'retry' ? 'Retrying failed work...' : 'Resuming stopped work...';
+      try {
+        const response = await fetch(`runs/${encodeURIComponent(run.id)}/${action}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        recoveryStatus.textContent = action === 'retry' ? 'Retry started.' : 'Resume started.';
+        await refresh();
+      } catch (failure) {
+        recoveryStatus.textContent = `Unable to ${action} flow: ${failure.message}`;
+        recoveryStatus.classList.add('error');
+        await refresh();
+      } finally {
+        recoveryButton.disabled = false;
+      }
+    }
+    recoveryButton.addEventListener('click', () => recoverRun(recoveryButton.dataset.action));
     async function openInstructions(step, button) {
       button.disabled = true;
       instructionStatus.classList.remove('error');

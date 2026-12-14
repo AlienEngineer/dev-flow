@@ -107,6 +107,34 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
           } catch (error) {
             response.writeHead(error.statusCode || 400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: error.message }));
           }
+        } else if (request.url?.startsWith(`${base}runs/`) && workflow) {
+          const origin = `http://127.0.0.1:${server.address().port}`;
+          if (request.headers.origin !== origin || request.headers['content-type'] !== 'application/json') {
+            response.writeHead(403).end();
+            return;
+          }
+          const [encodedId, action, ...extra] = request.url.slice(`${base}runs/`.length).split('/');
+          if (request.method !== 'POST' || !encodedId || !['retry', 'resume'].includes(action) || extra.length) {
+            response.writeHead(404).end();
+            return;
+          }
+          try {
+            let body = '';
+            for await (const chunk of request) {
+              body += chunk;
+              if (Buffer.byteLength(body) > 40000) throw Object.assign(new Error('Request is too large.'), { statusCode: 413 });
+            }
+            let value;
+            try { value = JSON.parse(body); } catch { throw Object.assign(new Error('Request body must be valid JSON.'), { statusCode: 400 }); }
+            if (!value || typeof value !== 'object' || Array.isArray(value)) {
+              throw Object.assign(new Error('Request body must be a JSON object.'), { statusCode: 400 });
+            }
+            const id = decodeURIComponent(encodedId);
+            const run = await workflow[action](id);
+            response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(run));
+          } catch (error) {
+            response.writeHead(error.statusCode || 500, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: error.message }));
+          }
         } else if (request.url === `${base}runs` && request.method === 'POST' && workflow) {
           const origin = `http://127.0.0.1:${server.address().port}`;
           if (request.headers.origin !== origin || request.headers['content-type'] !== 'application/json') {
