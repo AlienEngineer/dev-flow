@@ -23,8 +23,27 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
   let activeRecoveryRelease;
   let recoveryStore;
 
+  function authoredTestCases(testCases) {
+    return testCases.filter((testCase) => testCase.author === undefined || testCase.author === testCaseAgent.name);
+  }
+
+  function createTestWriterTasks(testCases) {
+    return authoredTestCases(testCases).map((testCase, index) => ({
+      id: `test-writer-${index + 1}`,
+      caseId: testCase.id,
+      label: `Implement test for ${testCase.id}: ${testCase.behavior}`,
+      status: 'pending',
+      output: JSON.stringify(testCase, null, 2),
+      startedAt: null,
+      finishedAt: null,
+    }));
+  }
+
   function runTasks(run) {
-    return [...run.tasks, run.planning, run.testCase, ...(run.implementation.tasks ?? []), run.implementation, run.testWriter, ...run.integration];
+    return [
+      ...run.tasks, run.planning, run.testCase, ...(run.implementation.tasks ?? []), run.implementation,
+      ...(run.testWriter.tasks ?? []), run.testWriter, ...run.integration,
+    ];
   }
 
   function markStopped(run) {
@@ -429,19 +448,21 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         trackAiUsage(testCaseSession, run.testCase);
         run.testCase.sessionId = testCaseSession.sessionId;
         const testCaseResponse = await testCaseSession.sendAndWait({
-          prompt: `Define actionable, user-focused behavior test cases for the following request. Include concrete inputs/actions and observable expected outcomes; do not assume a UI or implementation details. Return only the specified structured case format.${instructions.planning ? `\n\nProject-specific context:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
+          prompt: `Define actionable, user-focused behavior test cases for the following request. Include concrete inputs/actions and observable expected outcomes; do not assume a UI or implementation details. Include an author field on each case, using "${testCaseAgent.name}" for cases you authored. Return only the specified structured case format.${instructions.planning ? `\n\nProject-specific context:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
           responseSchema: testCaseResponseSchema,
         }, 1200000);
         const specification = JSON.parse(testCaseResponse?.data?.content ?? '');
         if (!specification || typeof specification !== 'object' || Array.isArray(specification) ||
             !Array.isArray(specification.testCases) || specification.testCases.length > 30 ||
             specification.testCases.some((item) => !item || typeof item !== 'object' || Array.isArray(item) ||
-              Object.keys(item).sort().join(',') !== 'behavior,expectedOutcome,id,inputs' ||
-              ['id', 'behavior', 'inputs', 'expectedOutcome'].some((key) => typeof item[key] !== 'string' || !item[key].trim()))) {
+              !['behavior,expectedOutcome,id,inputs', 'author,behavior,expectedOutcome,id,inputs'].includes(Object.keys(item).sort().join(',')) ||
+              ['id', 'behavior', 'inputs', 'expectedOutcome'].some((key) => typeof item[key] !== 'string' || !item[key].trim()) ||
+              (item.author !== undefined && (typeof item.author !== 'string' || !item.author.trim())))) {
           throw new Error('Test-case agent returned an invalid test-case specification.');
         }
         run.testCase.specification = specification;
         run.testCase.output = JSON.stringify(specification, null, 2);
+        run.testWriter.tasks = createTestWriterTasks(specification.testCases);
         await completeStep(run, run.testCase);
       }
 
@@ -483,7 +504,19 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         });
         trackAiUsage(testWriterSession, run.testWriter);
         run.testWriter.sessionId = testWriterSession.sessionId;
-        const caseIds = run.testCase.specification.testCases.map((item) => item.id);
+        const testWriterCases = authoredTestCases(run.testCase.specification.testCases);
+        const testWriterSpecification = { testCases: testWriterCases };
+        const caseIds = testWriterCases.map((item) => item.id);
+        run.testWriter.tasks = createTestWriterTasks(testWriterCases);
+        const testWriterTaskList = testWriterCases.map((testCase, index) =>
+          `${index + 1}. [${testCase.id}] Implement a test for this behavior: ${testCase.behavior}. Inputs/action: ${testCase.inputs} Expected outcome: ${testCase.expectedOutcome}`,
+        ).join('\n');
+        for (const task of run.testWriter.tasks) {
+          task.startedAt = now();
+          task.finishedAt = null;
+          task.status = 'running';
+        }
+        await persistRun(run);
         async function runTestWriter(message) {
           const response = await testWriterSession.sendAndWait({
             prompt: message,
@@ -519,7 +552,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           if (!failedCaseIds.length || !run.testWriter.testResults?.output) {
             throw new Error('Test-writer reported failing tests without the relevant case IDs and test output.');
           }
-          const failedCases = run.testCase.specification.testCases.filter((item) => failedCaseIds.includes(item.id));
+          const failedCases = authoredTestCases(run.testCase.specification.testCases).filter((item) => failedCaseIds.includes(item.id));
           current = run.implementation;
           run.testWriter.fixHandoffAttempted = true;
           try {
@@ -538,7 +571,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         }
 
         function testRerunPrompt() {
-          return `The Implementation agent has made a production-code fix. Rerun the same relevant tests against the existing test files. Do not edit any files during this rerun. Treat the specification's testCases array as the complete ordered task list and report implementedCases with every supplied case ID in that same order. Report exact commands, pass/fail counts, and complete output. If failures remain, return status "blocked" and include their case IDs and complete failure output; do not claim success.\n\nComplete test-case specification:\n${JSON.stringify(run.testCase.specification, null, 2)}\n\nPrevious failing case IDs:\n${JSON.stringify(run.testWriter.failedCases)}\n\nPrevious failing test output:\n${run.testWriter.testResults?.output ?? ''}`;
+          return `The Implementation agent has made a production-code fix. Rerun the same relevant tests against the existing test files, one test task per listed case, without merging or omitting any case. Do not edit any files during this rerun. Report implementedCases with every supplied case ID in the same order. Report exact commands, pass/fail counts, and complete output. If failures remain, return status "blocked" and include their case IDs and complete failure output; do not claim success.\n\nOrdered Test-writer tasks:\n${testWriterTaskList}\n\nComplete test-case specification:\n${JSON.stringify(testWriterSpecification, null, 2)}\n\nPrevious failing case IDs:\n${JSON.stringify(run.testWriter.failedCases)}\n\nPrevious failing test output:\n${run.testWriter.testResults?.output ?? ''}`;
         }
 
         let writerResult;
@@ -547,7 +580,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           current = run.testWriter;
           writerResult = await runTestWriter(testRerunPrompt());
         } else {
-          writerResult = await runTestWriter(`Implement tests exclusively from the Test-case agent's complete specification below. Its testCases array is the complete ordered task list: implement exactly one test task per case, preserving the original order and ID, without adding, omitting, merging, splitting, or reordering cases. Return implementedCases with every supplied ID in that same order. Run the relevant tests and return all required case and test-result fields.\n\nOriginal request:\n${prompt}\n\nComplete test-case specification:\n${JSON.stringify(run.testCase.specification, null, 2)}`);
+          writerResult = await runTestWriter(`Implement tests exclusively from the Test-case agent's complete specification below. Treat each numbered item as a separate, actionable task: implement one test for that case before moving to the next. Preserve the order and case ID; never add, omit, merge, split, or reorder cases. Return implementedCases with every supplied ID in that same order. Run the relevant tests and return all required case and test-result fields.\n\nOriginal request:\n${prompt}\n\nOrdered Test-writer tasks:\n${testWriterTaskList}\n\nComplete test-case specification:\n${JSON.stringify(testWriterSpecification, null, 2)}`);
           if (writerResult.testResults.failed > 0) {
             await delegateProductionFix();
             current = run.testWriter;
@@ -562,6 +595,10 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             ? `\nUnresolved test output:\n${writerResult.testResults.output}`
             : '';
           throw new Error(`Test-writer did not complete all specified cases with passing tests: ${writerResult.summary}${failureDetail}`);
+        }
+        for (const task of run.testWriter.tasks) {
+          task.finishedAt = now();
+          task.status = 'done';
         }
         await completeStep(run, run.testWriter);
       }
@@ -640,6 +677,12 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       if (closed) {
         markStopped(run);
       } else {
+        for (const task of run.testWriter.tasks ?? []) {
+          if (task.status !== 'running' && !(current === run.testWriter && task.status === 'pending')) continue;
+          task.finishedAt = now();
+          task.status = 'failed';
+          task.output += `\nError: ${error.message}\n`;
+        }
         if (current === run.implementation && !activeImplementationTask) {
           const task = run.implementation.tasks?.find((entry) => entry.status === 'pending');
           if (task) {
@@ -718,7 +761,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       planning: { id: 'planning', label: 'Define tasks from prompt', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null, tasks: [] },
       testCase: { id: 'test-cases', label: 'Define behavior-focused test cases', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null, specification: null },
       implementation: { id: 'implementation', label: 'Implement request', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null },
-      testWriter: { id: 'test-writer', label: 'Implement and run tests', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null },
+      testWriter: { id: 'test-writer', label: 'Implement and run tests', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null, tasks: [] },
       integration: [
         { id: 'commit', label: 'Commit changes', status: 'pending', output: '', startedAt: null, finishedAt: null },
         { id: 'merge', label: 'Merge default branch', status: 'pending', output: '', startedAt: null, finishedAt: null },
