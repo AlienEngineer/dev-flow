@@ -47,7 +47,34 @@ export async function createRecoveryStore(directory) {
     return runs;
   }
 
-  async function claim(runId, expectedState) {
+  async function remove(runId) {
+    if (typeof runId !== 'string' || !runId || /[\/\\]/.test(runId)) {
+      throw Object.assign(new Error('Invalid run ID.'), { statusCode: 400 });
+    }
+    await writes.get(runId);
+    let release;
+    try {
+      release = await claim(runId, 'completed', 'Only completed runs can be removed.');
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        throw Object.assign(new Error('Run not found.'), { statusCode: 404, cause: error });
+      }
+      throw error;
+    }
+    try {
+      await unlink(join(directory, runId + '.json'));
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        throw Object.assign(new Error('Run not found.'), { statusCode: 404, cause: error });
+      }
+      throw Object.assign(new Error('Could not remove run: ' + error.message), { statusCode: 500, cause: error });
+    } finally {
+      await release();
+    }
+    return { id: runId };
+  }
+
+  async function claim(runId, expectedState, stateErrorMessage = 'Run state changed before recovery could start.') {
     if (typeof runId !== 'string' || /[\/\\]/.test(runId)) throw new Error('Invalid run ID.');
     const lock = join(directory, runId + '.lock');
     const token = randomUUID();
@@ -102,7 +129,7 @@ export async function createRecoveryStore(directory) {
     try {
       const record = JSON.parse(await readFile(join(directory, runId + '.json'), 'utf8'));
       if (record?.version !== VERSION || record.run?.id !== runId || record.run.recovery?.status !== expectedState) {
-        throw Object.assign(new Error('Run state changed before recovery could start.'), { statusCode: 409 });
+        throw Object.assign(new Error(stateErrorMessage), { statusCode: 409 });
       }
     } catch (error) {
       await releaseClaim(lock, token);
@@ -124,6 +151,7 @@ export async function createRecoveryStore(directory) {
     load,
     save,
     claim,
+    remove,
     async flush() {
       await Promise.all(writes.values());
     },
