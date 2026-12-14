@@ -428,7 +428,7 @@
       const setupRight = point(nodes.setup, 'right');
       const implementationBottom = point(nodes.implementation, 'bottom');
       const links = [
-        ['setup-link', setupRight, point(nodes.implementation, 'left')],
+        ['setup-link', setupRight, point(nodes.integration, 'left')],
         ['implementation-link', implementationBottom, point(nodes.integration, 'top')],
       ];
       for (const [id, start, end] of links) {

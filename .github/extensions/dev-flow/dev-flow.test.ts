@@ -180,6 +180,7 @@ describe('dev-flow', () => {
     expect(page).toContain('.flow-links > path { fill: none; stroke: #7a94ba;');
     expect(page).toContain('id="setup-link" marker-end="url(#flow-arrow)"');
     expect(page).toContain('<marker id="flow-arrow"');
+    expect(page).toContain("['setup-link', setupRight, point(nodes.integration, 'left')]");
     expect(page).not.toContain('entry-link');
     expect(page).not.toContain('exit-link');
     expect(page).not.toContain('id="start-node"');
