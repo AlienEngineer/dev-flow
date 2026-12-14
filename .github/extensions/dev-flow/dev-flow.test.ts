@@ -179,8 +179,10 @@ describe('dev-flow', () => {
     expect(page).toContain("fetch('update'");
     expect(page).toContain('.flow-links > path { fill: none; stroke: #7a94ba;');
     expect(page).toContain('id="setup-link" marker-end="url(#flow-arrow)"');
+    expect(page).toContain('id="implementation-link" marker-end="url(#flow-arrow)"');
     expect(page).toContain('<marker id="flow-arrow"');
-    expect(page).toContain("['setup-link', setupRight, point(nodes.integration, 'left')]");
+    expect(page).toContain("['setup-link', setupRight, point(nodes.implementation, 'left')]");
+    expect(page).toContain("['implementation-link', implementationRight, point(nodes.integration, 'left')]");
     expect(page).not.toContain('entry-link');
     expect(page).not.toContain('exit-link');
     expect(page).not.toContain('id="start-node"');
@@ -194,7 +196,7 @@ describe('dev-flow', () => {
     expect(page).not.toContain('critique');
     expect(page.indexOf('<h3>Repository Setup</h3>')).toBeLessThan(page.indexOf('<h3>Implementation</h3>'));
     expect(page.indexOf('<h3>Implementation</h3>')).toBeLessThan(page.indexOf('<h3>Integration</h3>'));
-    expect(page).toContain('.integration-agent { grid-column: 3; grid-row: 2; }');
+    expect(page).toContain('.integration-agent { grid-column: 5; grid-row: 1; }');
     expect(page).toContain('id="queue-form"');
     expect(page).toContain('data-instruction-step="setup"');
     expect(page).toContain('data-instruction-step="implementation"');
