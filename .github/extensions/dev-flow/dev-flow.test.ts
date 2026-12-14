@@ -89,6 +89,32 @@ function flowLinkAttributes(page: string, id: string) {
   };
 }
 
+function sidebarPanelStatus(page: string, sessionId: string, runs: Array<{ ownerSessionId: string; recovery?: { status: string } }>) {
+  const functions = ['sidebarStatus', 'sessionStatus', 'createSidebarButton'].map((name) => {
+    const source = page.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n    \\}`))?.[0];
+    if (!source) throw new Error(`Sidebar ${name} logic was not found`);
+    return source;
+  });
+  const document = {
+    createElement() {
+      return {
+        children: [] as Array<{ textContent: string; className: string }>,
+        append(...children: Array<{ textContent: string; className: string }>) { this.children.push(...children); },
+      };
+    },
+  };
+  const sidebar = new Function('runs', 'document', `${functions.join('\n')}; return { sessionStatus, createSidebarButton };`)(runs, document);
+  const button = sidebar.createSidebarButton(sessionId, sidebar.sessionStatus(sessionId));
+  const badge = button.children[1];
+  return { label: badge.textContent, className: badge.className };
+}
+
+function sidebarRefreshKey(page: string, sessions: string[], currentSession: string, runs: Array<{ id: string; branch: string; recovery?: { status: string } }>) {
+  const expression = page.match(/const sessionKey = ([^\n]+);/)?.[1];
+  if (!expression) throw new Error('Sidebar refresh key was not found');
+  return new Function('data', 'runs', `return ${expression};`)({ sessions, currentSession }, runs);
+}
+
 function fakeClient(response: Promise<string>, implementation = Promise.resolve('{"status":"completed","summary":"Done","commitMessage":"feat: add greeting"}'), options: {
   onImplement?: (directory: string) => Promise<void>;
   onConflict?: (directory: string) => Promise<void>;
@@ -321,6 +347,42 @@ describe('dev-flow', () => {
     expect(await sessions.json()).toEqual({ sessions: ['session-a'], currentSession: 'session-a' });
     expect((await fetch(new URL('/', url))).status).toBe(404);
     expect((await fetch(url, { method: 'POST' })).status).toBe(405);
+  });
+
+  test('C1 labels a queued session Pending in the side panel', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    expect(sidebarPanelStatus(page, 'session-a', [])).toMatchObject({ label: 'Pending' });
+  });
+
+  test('C2 labels an actively executing session Running in the side panel', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    expect(sidebarPanelStatus(page, 'session-a', [
+      { ownerSessionId: 'session-a', recovery: { status: 'running' } },
+    ])).toMatchObject({ label: 'Running' });
+  });
+
+  test('C3 labels a finished session Complete in the side panel', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    expect(sidebarPanelStatus(page, 'session-a', [
+      { ownerSessionId: 'session-a', recovery: { status: 'completed' } },
+    ])).toMatchObject({ label: 'Complete' });
+  });
+
+  test('C4 refreshes the side-panel label as a session moves from Pending to Running to Complete', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    const runs = [{ id: 'run-a', branch: 'feature/session-a', ownerSessionId: 'session-a', recovery: { status: 'pending' } }];
+    const labels = [sidebarPanelStatus(page, 'session-a', runs).label];
+    const refreshKeys = [sidebarRefreshKey(page, ['session-a'], 'session-a', runs)];
+
+    runs[0].recovery.status = 'running';
+    labels.push(sidebarPanelStatus(page, 'session-a', runs).label);
+    refreshKeys.push(sidebarRefreshKey(page, ['session-a'], 'session-a', runs));
+    runs[0].recovery.status = 'completed';
+    labels.push(sidebarPanelStatus(page, 'session-a', runs).label);
+    refreshKeys.push(sidebarRefreshKey(page, ['session-a'], 'session-a', runs));
+
+    expect(labels).toEqual(['Pending', 'Running', 'Complete']);
+    expect(new Set(refreshKeys).size).toBe(3);
   });
 
   test('C1 turns flow arrows green after their step finishes', async () => {
