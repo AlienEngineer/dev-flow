@@ -23,7 +23,9 @@
     .update-status { margin: 8px 0 0; color: #9baac0; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
     .update-status.error { color: #ffc2c2; }
     button { font: inherit; color: inherit; cursor: pointer; }
-    .sidebar-list button { width: 100%; padding: 10px 12px; text-align: left; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; background: #121a26; border: 1px solid #263449; border-radius: 8px; transition: border-color .15s, background .15s; }
+    .sidebar-list button { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 10px 12px; text-align: left; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; background: #121a26; border: 1px solid #263449; border-radius: 8px; transition: border-color .15s, background .15s; }
+    .sidebar-session-label { min-width: 0; }
+    .sidebar-session-status { flex-shrink: 0; }
     .sidebar-list button:hover { border-color: #466185; background: #162131; }
     .sidebar-list button[aria-pressed="true"] { border-color: #518ef0; background: #14243b; }
     button:focus-visible, .graph-scroll:focus-visible { outline: 2px solid #74a9ff; outline-offset: 3px; }
@@ -393,15 +395,14 @@
           selectedRun = newRun.id;
           selectedTask = undefined;
         }
-        const sessionKey = JSON.stringify([data.sessions, data.currentSession, runs.map(({ id, branch }) => [id, branch])]);
+        const sessionKey = JSON.stringify([data.sessions, data.currentSession, runs.map(({ id, branch, recovery }) => [id, branch, recovery?.status])]);
         if (sessionKey !== renderedSessions) {
           list.replaceChildren();
           for (const id of data.sessions) {
             if (runs.some((run) => run.id === id)) continue;
             const item = document.createElement('li');
-            const button = document.createElement('button');
+            const button = createSidebarButton(id === data.currentSession ? `${id} (current)` : id, sessionStatus(id));
             button.dataset.sessionId = id;
-            button.textContent = id === data.currentSession ? `${id} (current)` : id;
             button.setAttribute('aria-pressed', String(id === selected));
             button.addEventListener('click', () => { selected = id; selectedRun = undefined; selectedTask = undefined; renderSelection(); });
             item.append(button);
@@ -409,9 +410,8 @@
           }
           for (const run of runs) {
             const item = document.createElement('li');
-            const button = document.createElement('button');
+            const button = createSidebarButton(run.branch || run.id, sidebarStatus(run.recovery?.status));
             button.dataset.runId = run.id;
-            button.textContent = run.branch || run.id;
             button.addEventListener('click', () => { selectedRun = run.id; selectedTask = undefined; renderSelection(); });
             item.append(button);
             list.append(item);
@@ -526,6 +526,28 @@
     }
     function isRunFinished(run) {
       return ['done', 'failed', 'blocked'].includes(stageStatus([...run.tasks, run.planning, run.testCase, run.implementation, run.testWriter, ...run.integration]));
+    }
+    function sidebarStatus(status) {
+      if (status === 'running') return { label: 'Running', className: 'running' };
+      if (status === 'completed') return { label: 'Complete', className: 'done' };
+      return { label: 'Pending', className: 'pending' };
+    }
+    function sessionStatus(sessionId) {
+      const statuses = runs.filter((run) => run.ownerSessionId === sessionId).map((run) => run.recovery?.status);
+      if (statuses.includes('running')) return sidebarStatus('running');
+      if (statuses.length && statuses.every((status) => status === 'completed')) return sidebarStatus('completed');
+      return sidebarStatus('pending');
+    }
+    function createSidebarButton(label, status) {
+      const button = document.createElement('button');
+      const name = document.createElement('span');
+      name.className = 'sidebar-session-label';
+      name.textContent = label;
+      const state = document.createElement('span');
+      state.className = `queue-state sidebar-session-status ${status.className}`;
+      state.textContent = status.label;
+      button.append(name, state);
+      return button;
     }
     function drawFlowLinks() {
       const bounds = flow.getBoundingClientRect();
