@@ -80,6 +80,15 @@ function flowArrowStates(page: string, taskStatus: string) {
   return getCompletedLinks(status, status, status, status, status);
 }
 
+function flowLinkAttributes(page: string, id: string) {
+  const attributes = page.match(new RegExp('<path\\s+id="' + id + '"([^>]*)>'))?.[1];
+  if (!attributes) throw new Error('Flow link ' + id + ' was not found');
+  return {
+    classes: attributes.match(/\bclass="([^"]*)"/)?.[1]?.split(/\s+/) ?? [],
+    markerEnd: attributes.match(/\bmarker-end="([^"]*)"/)?.[1],
+  };
+}
+
 function fakeClient(response: Promise<string>, implementation = Promise.resolve('{"status":"completed","summary":"Done","commitMessage":"feat: add greeting"}'), options: {
   onImplement?: (directory: string) => Promise<void>;
   onConflict?: (directory: string) => Promise<void>;
@@ -248,8 +257,8 @@ describe('dev-flow', () => {
     expect(page).toContain("fetch('update'");
     expect(page).toContain('.flow-links > path { fill: none; stroke: #7a94ba;');
     expect(page).toContain('id="setup-link" marker-end="url(#flow-arrow)"');
-    expect(page).toContain('id="planning-test-cases-link" marker-end="url(#flow-arrow)"');
-    expect(page).toContain('id="planning-implementation-link" marker-end="url(#flow-arrow)"');
+    expect(page).toContain('id="planning-test-cases-link" class="delegated" marker-end="url(#flow-arrow)"');
+    expect(page).toContain('id="planning-implementation-link" class="delegated" marker-end="url(#flow-arrow)"');
     expect(page).toContain('id="test-cases-writer-link" marker-end="url(#flow-arrow)"');
     expect(page).toContain('id="implementation-writer-link" marker-end="url(#flow-arrow)"');
     expect(page).toContain('id="writer-integration-link" marker-end="url(#flow-arrow)"');
@@ -340,6 +349,36 @@ describe('dev-flow', () => {
       'implementation-writer-link': false,
       'writer-integration-link': false,
     });
+  });
+
+  test('C1 animates a delegated flow arrow toward its receiving step', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    const link = flowLinkAttributes(page, 'planning-test-cases-link');
+
+    expect(page).toContain('.flow-links > path.delegated { stroke-dasharray: 8 8; animation: delegation-flow .9s linear infinite; }');
+    expect(page).toContain('@keyframes delegation-flow { to { stroke-dashoffset: -16; } }');
+    expect(link.classes).toContain('delegated');
+    expect(link.markerEnd).toBe('url(#flow-arrow)');
+    expect(page).toContain("['planning-test-cases-link', point(nodes.planning, 'bottom'), point(nodes.testCases, 'top'), 'start']");
+  });
+
+  test('C2 leaves regular flow arrows static while delegated arrows move', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+
+    expect(flowLinkAttributes(page, 'planning-test-cases-link').classes).toContain('delegated');
+    expect(flowLinkAttributes(page, 'setup-link').classes).not.toContain('delegated');
+    expect(flowLinkAttributes(page, 'test-cases-writer-link').classes).not.toContain('delegated');
+    expect(page).toContain('.flow-links > path.delegated { stroke-dasharray: 8 8; animation: delegation-flow .9s linear infinite; }');
+  });
+
+  test('C3 follows the arrow endpoint when a delegation runs in the reverse direction', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    const link = flowLinkAttributes(page, 'planning-test-cases-link');
+
+    expect(link.classes).toContain('delegated');
+    expect(link.markerEnd).toBe('url(#flow-arrow)');
+    expect(page).toContain('@keyframes delegation-flow { to { stroke-dashoffset: -16; } }');
+    expect(page).toContain("document.getElementById(id).setAttribute('d', ['M', start.x, start.y, 'L', start.x, routeY, 'L', end.x, routeY, 'L', end.x, end.y].join(' '));");
   });
 
   test('shows fitting task labels intact and clamps overflowing labels while preserving full accessible text', async () => {
