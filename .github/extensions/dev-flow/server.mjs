@@ -55,7 +55,7 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
             if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.step !== 'string') {
               throw Object.assign(new Error('Request body must include an instruction step.'), { statusCode: 400 });
             }
-            if (!['setup', 'implementation', 'integration'].includes(value.step)) {
+            if (!['setup', 'planning', 'implementation', 'integration'].includes(value.step)) {
               throw Object.assign(new Error('Unknown instruction step.'), { statusCode: 400 });
             }
             const opened = await workflow.openInstruction(value.step);
