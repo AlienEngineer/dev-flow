@@ -69,9 +69,9 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
     await persistRun(run);
   }
 
-  async function completeStep(run, task) {
+  async function completeStep(run, task, status = 'done') {
     task.finishedAt = now();
-    task.status = 'done';
+    task.status = status;
     run.recovery.lastCompletedStepId = task.id;
     run.recovery.currentStepId = null;
     await persistRun(run);
@@ -283,7 +283,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         trackAiUsage(planningSession, run.planning);
         current.sessionId = planningSession.sessionId;
         const planningResponse = await planningSession.sendAndWait({
-          prompt: `Define an ordered, request-specific list of actionable implementation tasks for the following request. Make each task independently implementable and order tasks by dependency. Assign only non-test verification to Implementation; the Test-case Author and Test-writer handle tests separately. Do not include tasks to create, edit, delete, or run tests, fixtures, snapshots, or test-only configuration. Return only the tasks; do not implement them.${instructions.planning ? `\n\nProject-specific task-planning instructions:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
+          prompt: `Define an ordered, request-specific list of actionable implementation tasks for the following request. Make each task independently implementable and order tasks by dependency. Assign only non-test verification to Implementation; the Test-case Author and Test-writer handle tests separately. Do not include tasks to create, edit, delete, or run tests, fixtures, snapshots, or test-only configuration. For mixed production and test requests, include only the production work; never include test work in an implementation task, even if explicitly requested. Return only the tasks; do not implement them.${instructions.planning ? `\n\nProject-specific task-planning instructions:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
           responseSchema: {
             type: 'object',
             properties: {
@@ -315,7 +315,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
 
       const needsTestCases = run.testCase.status !== 'done';
       const needsTestWriter = run.testWriter.status !== 'done';
-      const needsImplementation = run.implementation.tasks.some((task) => task.status !== 'done');
+      const needsImplementation = run.implementation.tasks.some((task) => !['done', 'skipped'].includes(task.status));
       const needsIntegration = run.integration.some((task) => task.status !== 'done');
       let implementationSession;
       const streamedMessages = new Set();
@@ -357,14 +357,14 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         });
       }
 
-      async function implement(message) {
+      async function implement(message, allowSkip = false) {
         if (!implementationSession) throw new Error('The implementation session is unavailable.');
         const implementationResponse = await implementationSession.sendAndWait({
           prompt: message,
           responseSchema: {
             type: 'object',
             properties: {
-              status: { type: 'string', enum: ['completed', 'blocked'] },
+              status: { type: 'string', enum: allowSkip ? ['completed', 'blocked', 'skipped'] : ['completed', 'blocked'] },
               summary: { type: 'string' },
               commitMessage: { type: 'string' },
             },
@@ -373,10 +373,10 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           },
         }, 1200000);
         const result = JSON.parse(implementationResponse?.data?.content ?? '');
-        if (!['completed', 'blocked'].includes(result.status) || typeof result.summary !== 'string' || typeof result.commitMessage !== 'string') {
+        if (!(allowSkip ? ['completed', 'blocked', 'skipped'] : ['completed', 'blocked']).includes(result.status) || typeof result.summary !== 'string' || typeof result.commitMessage !== 'string') {
           throw new Error('Implementation agent returned an invalid completion result.');
         }
-        if (result.status !== 'completed') throw new Error(`Implementation blocked: ${result.summary}`);
+        if (result.status === 'blocked') throw new Error(`Implementation blocked: ${result.summary}`);
         if (!observedMessages.has(implementationResponse?.data?.messageId) && !streamedMessages.has(implementationResponse?.data?.messageId)) {
           run.implementation.output += `\n${implementationResponse.data.content}\n`;
           if (activeImplementationTask) activeImplementationTask.output += `\n${implementationResponse.data.content}\n`;
@@ -387,14 +387,19 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       async function runImplementation() {
         if (run.implementation.status !== 'running') await startStep(run, run.implementation);
         for (const [index, task] of run.implementation.tasks.entries()) {
-          if (task.status === 'done') continue;
+          if (['done', 'skipped'].includes(task.status)) continue;
           current = run.implementation;
           activeImplementationTask = task;
           await startStep(run, task);
           try {
-            const result = await implement(`Implement task ${index + 1} of ${run.implementation.tasks.length} in ${worktree} on branch ${run.branch}. Complete this task before moving to the next task. For this invocation, the current task is the requested work; return completed only after it and its checks are complete, even if later tasks remain.${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nOriginal request:\n${prompt}\n\nOrdered implementation tasks:\n${run.planning.tasks.map((plannedTask, plannedIndex) => `${plannedIndex + 1}. ${plannedTask}`).join('\n')}\n\nCurrent task:\n${index + 1}. ${task.label}\n\nImplement only the current task; preserve earlier work and return a commit message summarizing the overall request.`);
-            run.commitMessage = result.commitMessage;
-            await completeStep(run, task);
+            const result = await implement(`Handle task ${index + 1} of ${run.implementation.tasks.length} in ${worktree} on branch ${run.branch}. Before moving to the next task, skip the task with status "skipped" if it only requires test work. If it combines production and test work, complete the production portion and report the skipped test work; never modify or run tests. Otherwise return completed only after the current task and its non-test checks are complete, even if later tasks remain.${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nOriginal request:\n${prompt}\n\nOrdered implementation tasks:\n${run.planning.tasks.map((plannedTask, plannedIndex) => `${plannedIndex + 1}. ${plannedTask}`).join('\n')}\n\nCurrent task:\n${index + 1}. ${task.label}\n\nHandle only the current task; preserve earlier work and return a commit message summarizing the overall request.`, true);
+            if (result.status === 'skipped') {
+              task.output += `\nSkipped: ${result.summary}\n`;
+              if (!run.commitMessage && result.commitMessage.trim()) run.commitMessage = result.commitMessage;
+            } else {
+              run.commitMessage = result.commitMessage;
+            }
+            await completeStep(run, task, result.status === 'skipped' ? 'skipped' : 'done');
           } catch (error) {
             task.finishedAt = now();
             task.status = closed ? 'stopped' : 'failed';
@@ -751,7 +756,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
     const step = run.recovery.currentStepId
       ? runTasks(run).find((task) => task.id === run.recovery.currentStepId) ??
         (run.recovery.currentStepId === 'implementation' ? run.implementation : undefined)
-      : runTasks(run).find((task) => task.status !== 'done');
+      : runTasks(run).find((task) => !['done', 'skipped'].includes(task.status));
     if (run.recovery.currentStepId && !step) {
       activeRecoveryRelease = undefined;
       await release();

@@ -151,6 +151,7 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
   onPrompt?: (prompt: string, session: number) => void;
   usage?: { inputTokens: number; outputTokens: number };
   planning?: Promise<string>;
+  implementationResponses?: string[];
   testCases?: Promise<string>;
   testWriter?: Promise<string>;
   testWriterResponses?: string[];
@@ -186,7 +187,7 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
           sends++;
           handlers.get('tool.execution_start')?.({ data: { toolName: 'edit', arguments: { path: 'example' } } });
           handlers.get('tool.execution_complete')?.({ data: { result: { detailedContent: 'File updated' } } });
-          const result = await implementation;
+          const result = options.implementationResponses?.[sends - 1] ?? await implementation;
           if (JSON.parse(result).status === 'completed') {
             if (sends === 1) {
               await (options.onImplement?.(config.workingDirectory) ?? writeFile(join(config.workingDirectory, 'hello.txt'), 'hello\n'));
@@ -221,6 +222,8 @@ describe('dev-flow', () => {
     expect(implementationAgent.prompt).toContain('do not run tests');
     expect(taskPlanningAgent.prompt).toContain('Do not assign creating, editing, deleting, or running tests');
     expect(taskPlanningAgent.prompt).toContain('verification assigned to Implementation must be non-test checks');
+    expect(taskPlanningAgent.prompt).toContain('Never include a test task or a test-work subtask');
+    expect(implementationAgent.prompt).toContain('skip it and return status "skipped"');
   });
   test('lists distinct active sessions and excludes stale registrations', async () => {
     const { directory, registry } = await setupRegistry('session-a');
@@ -805,6 +808,37 @@ describe('dev-flow', () => {
     expect(run.implementation.output).toContain('File updated');
     expect(run.implementation.sessionId).toBe('fake-3');
     expect(sessions[1]).toMatchObject({ agent: 'dev-flow-task-planning', customAgents: [{ name: 'dev-flow-task-planning' }], availableTools: [] });
+  });
+
+  test('skips test-only implementation tasks while continuing production work and test writing', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const prompts: string[] = [];
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/skip-tests'), undefined, {
+        planning: Promise.resolve(JSON.stringify({ tasks: ['Add greeting support', 'Update greeting tests', 'Check greeting behavior'] })),
+        implementationResponses: [
+          JSON.stringify({ status: 'completed', summary: 'Added greeting', commitMessage: 'feat: add greeting' }),
+          JSON.stringify({ status: 'skipped', summary: 'Test work belongs to the Test-writer', commitMessage: '' }),
+          JSON.stringify({ status: 'completed', summary: 'Checked greeting', commitMessage: 'feat: add greeting' }),
+        ],
+        onPrompt: (prompt) => prompts.push(prompt),
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Add greeting and update its tests');
+    await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
+
+    expect(run.recovery.status).toBe('completed');
+    expect(run.implementation.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'skipped', 'done']);
+    expect(run.implementation.tasks[1].output).toContain('Skipped: Test work belongs to the Test-writer');
+    expect(run.testWriter.status).toBe('done');
+    expect(prompts.find((prompt) => prompt.includes('Define an ordered, request-specific list'))).toContain('never include test work in an implementation task');
+    expect(prompts.filter((prompt) => prompt.includes('Current task:\n'))).toHaveLength(3);
+    const persisted = JSON.parse(await readFile(join(worktreeDirectory, '..', 'runs', `${run.id}.json`), 'utf8'));
+    expect(persisted.run.implementation.tasks[1].status).toBe('skipped');
   });
 
   test('runs test-case authoring concurrently and delays test writing until both agents finish', async () => {

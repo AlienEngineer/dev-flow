@@ -116,6 +116,7 @@
     .task.waiting { color: #ffe2a3; }
     .task.waiting::after { content: 'Answer questions'; font-size: 10px; }
     .task.done { color: #75e9a6; }
+    .task.skipped::after { content: 'Skipped'; font-size: 10px; }
     .task.failed, .task.blocked { color: #ff9595; }
     .task.blocked::after { content: 'Needs clarification'; font-size: 10px; }
     .details { margin-top: 24px; padding: 20px; border: 1px solid #29374b; border-radius: 12px; background: #151e2b; }
@@ -575,7 +576,7 @@
       if (stageTasks.some((task) => task.status === 'blocked')) return 'blocked';
       if (stageTasks.some((task) => task.status === 'waiting')) return 'waiting';
       if (stageTasks.some((task) => task.status === 'running')) return 'running';
-      return stageTasks.length && stageTasks.every((task) => task.status === 'done') ? 'done' : 'pending';
+      return stageTasks.length && stageTasks.every((task) => ['done', 'skipped'].includes(task.status)) ? 'done' : 'pending';
     }
     function isRunFinished(run) {
       return ['done', 'failed', 'blocked'].includes(stageStatus([...run.tasks, run.planning, run.testCase, run.implementation, run.testWriter, ...run.integration]));
@@ -698,7 +699,7 @@
       const testWriterTask = run?.testWriter || initialTestWriter;
       const integration = run?.integration || initialIntegration;
       const currentTasks = [...setupTasks, planningTask, testCaseTask, ...implementationStageTasks, testWriterTask, ...integration];
-      const completed = currentTasks.filter((task) => task.status === 'done').length;
+      const completed = currentTasks.filter((task) => ['done', 'skipped'].includes(task.status)).length;
       const failed = currentTasks.find((task) => task.status === 'failed');
       const running = currentTasks.find((task) => task.status === 'running');
       const status = stageStatus(currentTasks);
