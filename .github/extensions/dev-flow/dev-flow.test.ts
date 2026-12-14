@@ -254,6 +254,18 @@ describe('dev-flow', () => {
     expect((await fetch(url, { method: 'POST' })).status).toBe(405);
   });
 
+  test('shows fitting task labels intact and clamps overflowing labels while preserving full accessible text', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    const taskLabelStyle = page.match(/\.task button \{([^}]*)\}/)?.[1];
+    expect(taskLabelStyle).toContain('display: -webkit-box;');
+    expect(taskLabelStyle).toContain('-webkit-box-orient: vertical;');
+    expect(taskLabelStyle).toContain('-webkit-line-clamp: 2;');
+    expect(taskLabelStyle).toContain('overflow: hidden;');
+    expect(page).toContain('button.textContent = task.label;');
+    expect(page).toContain("button.setAttribute('aria-label', `${task.label}: ${task.status}. Show output.`);");
+    expect(page).toContain('detailsTitle.textContent = `${task.label} — ${task.status}`;');
+  });
+
   test('routes same-origin retry and resume actions and returns updated run state', async () => {
     const run: any = { id: 'run-a', recovery: { status: 'failed' } };
     let retryCalls = 0;
