@@ -429,7 +429,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         }, 1200000);
         const specification = JSON.parse(testCaseResponse?.data?.content ?? '');
         if (!specification || typeof specification !== 'object' || Array.isArray(specification) ||
-            !Array.isArray(specification.testCases) || specification.testCases.length < 1 || specification.testCases.length > 30 ||
+            !Array.isArray(specification.testCases) || specification.testCases.length > 30 ||
             specification.testCases.some((item) => !item || typeof item !== 'object' || Array.isArray(item) ||
               Object.keys(item).sort().join(',') !== 'behavior,expectedOutcome,id,inputs' ||
               ['id', 'behavior', 'inputs', 'expectedOutcome'].some((key) => typeof item[key] !== 'string' || !item[key].trim()))) {
@@ -491,8 +491,8 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           const testResults = result?.testResults;
           if (!['completed', 'blocked'].includes(result?.status) || typeof result.summary !== 'string' ||
               !Array.isArray(result.implementedCases) ||
-              result.implementedCases.some((id) => typeof id !== 'string' || !caseIds.includes(id)) ||
-              new Set(result.implementedCases).size !== result.implementedCases.length ||
+              result.implementedCases.length !== caseIds.length ||
+              result.implementedCases.some((id, index) => id !== caseIds[index]) ||
               !Array.isArray(result.failedCases) ||
               result.failedCases.some((id) => typeof id !== 'string' || !caseIds.includes(id)) ||
               new Set(result.failedCases).size !== result.failedCases.length ||
@@ -533,7 +533,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         }
 
         function testRerunPrompt() {
-          return `The Implementation agent has made a production-code fix. Rerun the same relevant tests against the existing test files. Do not edit any files during this rerun. Report the supplied case IDs, exact commands, pass/fail counts, and complete output. If failures remain, return status "blocked" and include their case IDs and complete failure output; do not claim success.\n\nComplete test-case specification:\n${JSON.stringify(run.testCase.specification, null, 2)}\n\nPrevious failing case IDs:\n${JSON.stringify(run.testWriter.failedCases)}\n\nPrevious failing test output:\n${run.testWriter.testResults?.output ?? ''}`;
+          return `The Implementation agent has made a production-code fix. Rerun the same relevant tests against the existing test files. Do not edit any files during this rerun. Treat the specification's testCases array as the complete ordered task list and report implementedCases with every supplied case ID in that same order. Report exact commands, pass/fail counts, and complete output. If failures remain, return status "blocked" and include their case IDs and complete failure output; do not claim success.\n\nComplete test-case specification:\n${JSON.stringify(run.testCase.specification, null, 2)}\n\nPrevious failing case IDs:\n${JSON.stringify(run.testWriter.failedCases)}\n\nPrevious failing test output:\n${run.testWriter.testResults?.output ?? ''}`;
         }
 
         let writerResult;
@@ -542,7 +542,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           current = run.testWriter;
           writerResult = await runTestWriter(testRerunPrompt());
         } else {
-          writerResult = await runTestWriter(`Implement tests exclusively from the Test-case agent's complete specification below. Treat every case as a requirement. Run the relevant tests and return all required case and test-result fields.\n\nOriginal request:\n${prompt}\n\nComplete test-case specification:\n${JSON.stringify(run.testCase.specification, null, 2)}`);
+          writerResult = await runTestWriter(`Implement tests exclusively from the Test-case agent's complete specification below. Its testCases array is the complete ordered task list: implement exactly one test task per case, preserving the original order and ID, without adding, omitting, merging, splitting, or reordering cases. Return implementedCases with every supplied ID in that same order. Run the relevant tests and return all required case and test-result fields.\n\nOriginal request:\n${prompt}\n\nComplete test-case specification:\n${JSON.stringify(run.testCase.specification, null, 2)}`);
           if (writerResult.testResults.failed > 0) {
             await delegateProductionFix();
             current = run.testWriter;

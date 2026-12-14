@@ -12,7 +12,7 @@ export const testCaseResponseSchema = {
   properties: {
     testCases: {
       type: 'array',
-      minItems: 1,
+      minItems: 0,
       maxItems: 30,
       items: {
         type: 'object',
