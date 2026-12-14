@@ -66,6 +66,20 @@ async function waitFor(predicate: () => boolean) {
   }
 }
 
+function flowArrowStates(page: string, taskStatus: string) {
+  const stageStatusSource = page.match(/function stageStatus\(stageTasks\) \{[\s\S]*?\n    \}/)?.[0];
+  const completedLinksSource = page.match(/const completedLinks = \{([\s\S]*?)\n      \};/)?.[1];
+  if (!stageStatusSource || !completedLinksSource) throw new Error('Flow arrow status logic was not found');
+
+  const stageStatus = new Function(`${stageStatusSource}; return stageStatus;`)() as (tasks: Array<{ status: string }>) => string;
+  const status = stageStatus([{ status: taskStatus }]);
+  const getCompletedLinks = new Function(
+    'setupStatus', 'planStatus', 'testCaseState', 'implStatus', 'testWriterState',
+    `return ({${completedLinksSource}});`,
+  ) as (...statuses: string[]) => Record<string, boolean>;
+  return getCompletedLinks(status, status, status, status, status);
+}
+
 function fakeClient(response: Promise<string>, implementation = Promise.resolve('{"status":"completed","summary":"Done","commitMessage":"feat: add greeting"}'), options: {
   onImplement?: (directory: string) => Promise<void>;
   onConflict?: (directory: string) => Promise<void>;
@@ -298,6 +312,34 @@ describe('dev-flow', () => {
     expect(await sessions.json()).toEqual({ sessions: ['session-a'], currentSession: 'session-a' });
     expect((await fetch(new URL('/', url))).status).toBe(404);
     expect((await fetch(url, { method: 'POST' })).status).toBe(405);
+  });
+
+  test('C1 turns flow arrows green after their step finishes', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    expect(page).toContain('.flow-links > path.done { stroke: #75e9a6; marker-end: url(#flow-arrow-done); }');
+    expect(page).toContain('<marker id="flow-arrow-done"');
+    expect(page).toContain('fill="#75e9a6"');
+    expect(flowArrowStates(page, 'done')).toEqual({
+      'setup-link': true,
+      'planning-test-cases-link': true,
+      'planning-implementation-link': true,
+      'test-cases-writer-link': true,
+      'implementation-writer-link': true,
+      'writer-integration-link': true,
+    });
+  });
+
+  test('C2 keeps flow arrows in their default color while a step is in progress', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    expect(page).toContain('.flow-links > path { fill: none; stroke: #7a94ba;');
+    expect(flowArrowStates(page, 'running')).toEqual({
+      'setup-link': false,
+      'planning-test-cases-link': false,
+      'planning-implementation-link': false,
+      'test-cases-writer-link': false,
+      'implementation-writer-link': false,
+      'writer-integration-link': false,
+    });
   });
 
   test('shows fitting task labels intact and clamps overflowing labels while preserving full accessible text', async () => {
