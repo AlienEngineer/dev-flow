@@ -149,7 +149,7 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
 describe('dev-flow', () => {
   test('enforces agent ownership boundaries and structured test reports', () => {
     expect(testWriterAgent.name).toBe('dev-flow-test-writer');
-    expect(testWriterAgent.prompt).toContain('Treat every supplied case as a requirement');
+    expect(testWriterAgent.prompt).toContain('testCases array as the complete ordered task list');
     expect(testWriterAgent.prompt).toContain('Modify test files only');
     expect(testWriterAgent.prompt).toContain('Do not create, edit, or delete production source');
     expect(testWriterAgent.prompt).toContain('Run the relevant tests after editing');
@@ -699,6 +699,97 @@ describe('dev-flow', () => {
     expect(run.testWriter.status).toBe('done');
     expect(run.testWriter.implementedCases).toEqual(['C1']);
     expect(run.testWriter.testResults).toMatchObject({ commands: ['bun test'], passed: 1, failed: 0 });
+  });
+
+  test('C1 uses exactly the supplied cases as the Test-writer task list', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const caseSpec = { testCases: [
+      { id: 'C1', behavior: 'Save a draft', inputs: 'Save a draft', expectedOutcome: 'The draft is saved' },
+      { id: 'C2', behavior: 'Submit a form', inputs: 'Submit a form', expectedOutcome: 'The form is submitted' },
+    ] };
+    const writerPrompt: string[] = [];
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/exact-writer-cases'), undefined, {
+        onPrompt: (prompt) => { if (prompt.includes('Complete test-case specification:')) writerPrompt.push(prompt); },
+        testCases: Promise.resolve(JSON.stringify(caseSpec)),
+        testWriter: Promise.resolve(JSON.stringify({
+          status: 'completed', summary: 'Implemented the supplied cases', implementedCases: ['C1', 'C2'], failedCases: [],
+          testResults: { commands: ['bun test'], passed: 2, failed: 0, output: '2 pass' },
+        })),
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Create form tests');
+    await waitFor(() => run.integration[5].status === 'done' || run.testWriter.status === 'failed');
+
+    expect(writerPrompt).toHaveLength(1);
+    expect(writerPrompt[0]).toContain(JSON.stringify(caseSpec, null, 2));
+    expect(run.testWriter.status).toBe('done');
+    expect(run.testWriter.implementedCases).toEqual(['C1', 'C2']);
+  });
+
+  test('C2 replaces previously requested tasks with the latest author-provided cases', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const previousCases = [
+      { id: 'C1', behavior: 'Save a draft', inputs: 'Save a draft', expectedOutcome: 'The draft is saved' },
+      { id: 'C2', behavior: 'Submit a form', inputs: 'Submit a form', expectedOutcome: 'The form is submitted' },
+    ];
+    const latestCases = [
+      { id: 'C3', behavior: 'Cancel an order', inputs: 'Cancel an order', expectedOutcome: 'The order is cancelled' },
+      { id: 'C4', behavior: 'View order status', inputs: 'View order status', expectedOutcome: 'The status is shown' },
+    ];
+    const writerPrompt: string[] = [];
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/replaced-writer-cases'), undefined, {
+        onPrompt: (prompt) => { if (prompt.includes('Complete test-case specification:')) writerPrompt.push(prompt); },
+        testCases: Promise.resolve(JSON.stringify({ testCases: latestCases })),
+        testWriter: Promise.resolve(JSON.stringify({
+          status: 'completed', summary: 'Implemented the latest cases', implementedCases: ['C3', 'C4'], failedCases: [],
+          testResults: { commands: ['bun test'], passed: 2, failed: 0, output: '2 pass' },
+        })),
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Replace the form tests with order tests');
+    await waitFor(() => run.integration[5].status === 'done' || run.testWriter.status === 'failed');
+
+    expect(writerPrompt).toHaveLength(1);
+    expect(writerPrompt[0]).toContain(JSON.stringify({ testCases: latestCases }, null, 2));
+    for (const previousCase of previousCases) expect(writerPrompt[0]).not.toContain(previousCase.behavior);
+    expect(run.testWriter.status).toBe('done');
+    expect(run.testWriter.implementedCases).toEqual(['C3', 'C4']);
+  });
+
+  test('C3 keeps the Test-writer task list empty when the author provides no cases', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/empty-writer-cases'), undefined, {
+        testCases: Promise.resolve('{"testCases":[]}'),
+        testWriter: Promise.resolve(JSON.stringify({
+          status: 'completed', summary: 'No test tasks were supplied', implementedCases: [], failedCases: [],
+          testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
+        })),
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('No test cases');
+    await waitFor(() => run.testWriter.status === 'done' || run.testCase.status === 'failed');
+
+    expect(run.testCase.specification).toEqual({ testCases: [] });
+    expect(run.testWriter.status).toBe('done');
+    expect(run.testWriter.implementedCases).toEqual([]);
   });
 
   test('delegates failing-test production fixes to Implementation and reruns tests with Test-writer', async () => {
