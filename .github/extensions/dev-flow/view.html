@@ -65,7 +65,7 @@
     .graph-scroll { overflow-x: auto; border: 1px solid #263449; border-radius: 12px; background: #0e1520; }
     .flow { position: relative; display: grid; grid-template-columns: 300px 44px 300px; grid-template-rows: auto auto; row-gap: 24px; align-content: center; justify-content: center; width: max-content; min-width: 100%; min-height: 300px; padding: 32px 24px; }
     .flow-links { position: absolute; z-index: 0; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
-    .flow-links > path { fill: none; stroke: #7a94ba; stroke-width: 2; marker-end: url(#flow-arrow); }
+    .flow-links > path { fill: none; stroke: #7a94ba; stroke-width: 2; }
     .repository-agent { grid-column: 1; grid-row: 1; }
     .implementation-agent { grid-column: 3; grid-row: 1; }
     .integration-agent { grid-column: 3; grid-row: 2; }
@@ -152,7 +152,6 @@
       <div class="graph-scroll" tabindex="0" aria-label="Scrollable agent flow diagram">
         <div class="flow" aria-label="Repository Setup, Implementation, Integration">
           <svg class="flow-links" aria-hidden="true">
-            <defs><marker id="flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7a94ba"></path></marker></defs>
             <path id="entry-link"></path><path id="setup-link"></path><path id="implementation-link"></path><path id="exit-link"></path>
           </svg>
           <div class="agent repository-agent">
