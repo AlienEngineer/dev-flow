@@ -160,7 +160,7 @@
       <div class="graph-scroll" tabindex="0" aria-label="Scrollable agent flow diagram">
         <div class="flow" aria-label="Repository Setup, Implementation, Integration">
           <svg class="flow-links" aria-hidden="true">
-            <path id="setup-link"></path><path id="implementation-link"></path><path id="exit-link"></path>
+            <path id="setup-link"></path><path id="implementation-link"></path>
           </svg>
           <div class="agent repository-agent">
             <div class="agent-header">
@@ -422,11 +422,9 @@
       };
       const setupRight = point(nodes.setup, 'right');
       const implementationBottom = point(nodes.implementation, 'bottom');
-      const integrationRight = point(nodes.integration, 'right');
       const links = [
         ['setup-link', setupRight, point(nodes.implementation, 'left')],
         ['implementation-link', implementationBottom, point(nodes.integration, 'top')],
-        ['exit-link', integrationRight, { x: flow.clientWidth, y: integrationRight.y }],
       ];
       for (const [id, start, end] of links) {
         document.getElementById(id).setAttribute('d', `M ${start.x} ${start.y} L ${end.x} ${end.y}`);
