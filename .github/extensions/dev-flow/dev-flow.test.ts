@@ -179,7 +179,7 @@ describe('dev-flow', () => {
     expect(page).toContain("fetch('update'");
     expect(page).toContain('.flow-links > path { fill: none; stroke: #7a94ba;');
     expect(page).not.toContain('entry-link');
-    expect(page).toContain('<path id="exit-link"></path>');
+    expect(page).not.toContain('exit-link');
     expect(page).not.toContain('id="start-node"');
     expect(page).not.toContain('id="finish-node"');
     expect(page).toContain('const flowResizeObserver = new ResizeObserver');
