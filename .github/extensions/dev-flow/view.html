@@ -86,7 +86,7 @@
     .agent-label { margin: 5px 0 0; color: #97b4dc; font: 11px ui-monospace, monospace; }
     .agent.collapsed { align-self: center; padding: 10px 12px; }
     .agent.collapsed .agent-header { align-items: center; margin-bottom: 0; }
-    .agent.collapsed .agent-number, .agent.collapsed .agent-label, .agent.collapsed .status, .agent.collapsed .tasks-label, .agent.collapsed .agent-tasks { display: none; }
+    .agent.collapsed .agent-number, .agent.collapsed .agent-label, .agent.collapsed .status, .agent.collapsed .tasks-label, .agent.collapsed .agent-tasks, .agent.collapsed .agent-cost { display: none; }
     .status { padding: 4px 6px; border-radius: 4px; color: #a7b5cb; background: #263246; font-size: 9px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
     .status.running { color: #b0cfff; background: #224c85; }
     .status.waiting { color: #ffe2a3; background: #59451d; }
@@ -97,6 +97,10 @@
     .task button { flex: 1; min-width: 0; padding: 9px 0; text-align: left; line-height: 1.35; border: 0; background: transparent; }
     .task button:hover { text-decoration: underline; text-underline-offset: 3px; }
     .task-time { flex-shrink: 0; font-size: 11px; font-variant-numeric: tabular-nums; color: #9baac0; }
+    .agent-cost { margin-top: 12px; padding-top: 10px; border-top: 1px solid #263449; }
+    .cost-label { margin: 0 0 6px; color: #8a9bb3; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    .cost-row { display: flex; justify-content: space-between; gap: 8px; color: #9baac0; font-size: 10px; line-height: 1.5; }
+    .cost-row strong { color: #b8c8df; font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
     .spinner { width: 14px; height: 14px; flex-shrink: 0; border: 2px solid #547566; border-top-color: #75e9a6; border-radius: 50%; animation: spin .8s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
     @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
@@ -175,6 +179,11 @@
             </div>
             <p class="tasks-label">Tasks</p>
             <div id="tasks" class="agent-tasks"></div>
+            <section class="agent-cost" aria-label="Cost">
+              <p class="cost-label">Cost</p>
+              <div class="cost-row"><span>Total elapsed time</span><strong id="setup-cost-time">--:--</strong></div>
+              <div class="cost-row"><span>Total AI token usage</span><strong id="setup-cost-tokens">0 tokens</strong></div>
+            </section>
           </div>
           <div class="agent task-planning-agent">
             <div class="agent-header">
@@ -183,6 +192,11 @@
             </div>
             <p class="tasks-label">Tasks</p>
             <div id="planning-tasks" class="agent-tasks"></div>
+            <section class="agent-cost" aria-label="Cost">
+              <p class="cost-label">Cost</p>
+              <div class="cost-row"><span>Total elapsed time</span><strong id="planning-cost-time">--:--</strong></div>
+              <div class="cost-row"><span>Total AI token usage</span><strong id="planning-cost-tokens">0 tokens</strong></div>
+            </section>
           </div>
           <div class="agent implementation-agent">
             <div class="agent-header">
@@ -191,6 +205,11 @@
             </div>
             <p class="tasks-label">Tasks</p>
             <div id="implementation-tasks" class="agent-tasks"></div>
+            <section class="agent-cost" aria-label="Cost">
+              <p class="cost-label">Cost</p>
+              <div class="cost-row"><span>Total elapsed time</span><strong id="implementation-cost-time">--:--</strong></div>
+              <div class="cost-row"><span>Total AI token usage</span><strong id="implementation-cost-tokens">0 tokens</strong></div>
+            </section>
           </div>
           <div class="agent integration-agent">
             <div class="agent-header">
@@ -199,6 +218,11 @@
             </div>
             <p class="tasks-label">Tasks</p>
             <div id="integration-tasks" class="agent-tasks"></div>
+            <section class="agent-cost" aria-label="Cost">
+              <p class="cost-label">Cost</p>
+              <div class="cost-row"><span>Total elapsed time</span><strong id="integration-cost-time">--:--</strong></div>
+              <div class="cost-row"><span>Total AI token usage</span><strong id="integration-cost-tokens">0 tokens</strong></div>
+            </section>
           </div>
         </div>
       </div>
@@ -217,6 +241,12 @@
     const planningTasks = document.getElementById('planning-tasks');
     const implementationTasks = document.getElementById('implementation-tasks');
     const integrationTasks = document.getElementById('integration-tasks');
+    const stageCosts = {
+      setup: { time: document.getElementById('setup-cost-time'), tokens: document.getElementById('setup-cost-tokens') },
+      planning: { time: document.getElementById('planning-cost-time'), tokens: document.getElementById('planning-cost-tokens') },
+      implementation: { time: document.getElementById('implementation-cost-time'), tokens: document.getElementById('implementation-cost-tokens') },
+      integration: { time: document.getElementById('integration-cost-time'), tokens: document.getElementById('integration-cost-tokens') },
+    };
     const details = document.getElementById('details');
     const detailsTitle = document.getElementById('details-title');
     const detailsOutput = document.getElementById('details-output');
@@ -408,14 +438,30 @@
         renderQueue();
       }
     }
+    function formatDuration(seconds) {
+      const hours = Math.floor(seconds / 3600);
+      const minutes = Math.floor(seconds / 60) % 60;
+      const remainder = String(seconds % 60).padStart(2, '0');
+      return hours ? hours + ':' + String(minutes).padStart(2, '0') + ':' + remainder : minutes + ':' + remainder;
+    }
     function elapsed(task) {
       if (typeof task.startedAt !== 'number') return '--:--';
       const end = typeof task.finishedAt === 'number' ? task.finishedAt : Date.now();
       const seconds = Math.max(0, Math.floor((end - task.startedAt) / 1000));
-      const hours = Math.floor(seconds / 3600);
-      const minutes = Math.floor(seconds / 60) % 60;
-      const remainder = String(seconds % 60).padStart(2, '0');
-      return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${remainder}` : `${minutes}:${remainder}`;
+      return formatDuration(seconds);
+    }
+    function renderCost(elements, stageTasks) {
+      const now = Date.now();
+      const elapsedMs = stageTasks.reduce((total, task) => {
+        const previousDuration = task.elapsedMs ?? 0;
+        if (typeof task.startedAt !== 'number') return total + previousDuration;
+        const end = typeof task.finishedAt === 'number' ? task.finishedAt : now;
+        return total + previousDuration + Math.max(0, end - task.startedAt);
+      }, 0);
+      const hasStarted = stageTasks.some((task) => typeof task.startedAt === 'number' || typeof task.elapsedMs === 'number');
+      const tokens = stageTasks.reduce((total, task) => total + (task.aiTokenUsage ?? 0), 0);
+      elements.time.textContent = hasStarted ? formatDuration(Math.floor(elapsedMs / 1000)) : '--:--';
+      elements.tokens.textContent = tokens.toLocaleString() + ' tokens';
     }
     function stageStatus(stageTasks) {
       if (stageTasks.some((task) => task.status === 'failed')) return 'failed';
@@ -544,6 +590,10 @@
       renderTasks(planningTasks, [planningTask]);
       renderTasks(implementationTasks, [implementationTask]);
       renderTasks(integrationTasks, integration);
+      renderCost(stageCosts.setup, setupTasks);
+      renderCost(stageCosts.planning, [planningTask]);
+      renderCost(stageCosts.implementation, [implementationTask]);
+      renderCost(stageCosts.integration, integration);
       drawFlowLinks();
       const task = currentTasks.find((entry) => entry.id === selectedTask);
       details.hidden = !task;

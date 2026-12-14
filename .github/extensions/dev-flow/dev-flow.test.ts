@@ -65,6 +65,7 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
   onImplement?: (directory: string) => Promise<void>;
   onConflict?: (directory: string) => Promise<void>;
   onPrompt?: (prompt: string, session: number) => void;
+  usage?: { inputTokens: number; outputTokens: number };
   planning?: Promise<string>;
   onSession?: (config: { agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }) => void;
 } = {}) {
@@ -81,6 +82,7 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
         on(name: string, handler: (event: any) => void) { handlers.set(name, handler); },
         async sendAndWait(request: { prompt: string }) {
           options.onPrompt?.(request.prompt, current);
+          if (options.usage) handlers.get('assistant.usage')?.({ data: options.usage });
           const agentName = typeof config.agent === 'string' ? config.agent : config.agent?.name;
           if (agentName === 'df-task-planner') {
             return { data: { content: await (options.planning ?? Promise.resolve('{"tasks":["Add greeting support"]}')) } };
@@ -191,6 +193,9 @@ describe('dev-flow', () => {
     const page = await html.text();
     expect(page).toContain('aria-label="Repository Setup, Task Planning, Implementation, Integration"');
     expect(page).toContain('id="update-button"');
+    expect(page.match(/<p class="cost-label">Cost<\/p>/g)).toHaveLength(4);
+    expect(page.match(/<span>Total elapsed time<\/span>/g)).toHaveLength(4);
+    expect(page.match(/<span>Total AI token usage<\/span>/g)).toHaveLength(4);
     expect(page).toContain("fetch('update'");
     expect(page).toContain('.flow-links > path { fill: none; stroke: #7a94ba;');
     expect(page).toContain('id="setup-link" marker-end="url(#flow-arrow)"');
@@ -394,7 +399,11 @@ describe('dev-flow', () => {
     const prompts: string[] = [];
     const sessions: Array<{ agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }> = [];
     const workflow = createTestWorkflow({
-      createClient: () => fakeClient(name, undefined, { onPrompt: (prompt) => prompts.push(prompt), onSession: (config) => sessions.push(config) }),
+      createClient: () => fakeClient(name, undefined, {
+        onPrompt: (prompt) => prompts.push(prompt),
+        onSession: (config) => sessions.push(config),
+        usage: { inputTokens: 120, outputTokens: 30 },
+      }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
       getProjectInstructions: async () => ({ setup: 'Use the feature prefix.', planning: 'Keep the task list focused.', implementation: "Follow this project's conventions.", integration: '' }),
@@ -429,6 +438,9 @@ describe('dev-flow', () => {
     expect(prompts[2]).toContain("Follow this project's conventions.");
     expect(prompts[2]).toContain('1. Add greeting support');
     expect(run.planning).toMatchObject({ status: 'done', tasks: ['Add greeting support'] });
+    expect(run.tasks[0].aiTokenUsage).toBe(150);
+    expect(run.planning.aiTokenUsage).toBe(150);
+    expect(run.implementation.aiTokenUsage).toBe(150);
     expect(run.tasks[1].output).toContain('refs/remotes/origin/main');
     expect(run.tasks[2].output).toContain('git worktree add -b feature/add-login');
     expect((await git('git', ['branch', '--show-current'], { cwd: directory })).stdout.trim()).toBe('main');
