@@ -1,0 +1,756 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { registerSession } from './sessions.mjs';
+import { createServer } from './server.mjs';
+import { openDevFlow } from './browser.mjs';
+import { createWorkflow } from './workflow.mjs';
+import { createQueueTool } from './queue-tool.mjs';
+import { integrate } from './integration-agent.mjs';
+import { createProjectInstructions } from './project-instructions.mjs';
+
+const git = promisify(execFile);
+
+const cleanup: Array<() => Promise<void>> = [];
+const successfulGh = async (_command: string, args: string[]) => ({
+  stdout: args[1] === 'create' ? 'https://github.com/test/repo/pull/1\n' : '',
+  stderr: '',
+});
+const createTestWorkflow = (options: Parameters<typeof createWorkflow>[0]) => createWorkflow({ ...options, runGh: options.runGh || successfulGh });
+
+afterEach(async () => {
+  for (const close of cleanup.splice(0).reverse()) await close();
+});
+
+async function setupRegistry(sessionId: string) {
+  const directory = await mkdtemp(join(tmpdir(), 'dev-flow-test-'));
+  cleanup.push(() => rm(directory, { recursive: true, force: true }));
+  const registry = await registerSession(directory, sessionId, (error: Error) => { throw error; });
+  cleanup.push(() => registry.close());
+  return { directory, registry };
+}
+
+async function setupRepository() {
+  const root = await mkdtemp(join(tmpdir(), 'dev-flow-git-'));
+  cleanup.push(() => rm(root, { recursive: true, force: true }));
+  const directory = join(root, 'source');
+  const remote = join(root, 'remote.git');
+  const worktreeDirectory = join(root, 'worktrees');
+  await mkdir(directory);
+  await git('git', ['init', '--bare', '-b', 'main', remote]);
+  await git('git', ['init', '-b', 'main'], { cwd: directory });
+  await git('git', ['config', 'user.name', 'Test'], { cwd: directory });
+  await git('git', ['config', 'user.email', 'test@example.com'], { cwd: directory });
+  await writeFile(join(directory, 'shared.txt'), 'base\n');
+  await git('git', ['add', 'shared.txt'], { cwd: directory });
+  await git('git', ['commit', '-m', 'Initial'], { cwd: directory });
+  await git('git', ['remote', 'add', 'origin', remote], { cwd: directory });
+  await git('git', ['push', '-u', 'origin', 'main'], { cwd: directory });
+  return { directory, remote, root, worktreeDirectory };
+}
+
+async function waitFor(predicate: () => boolean) {
+  const deadline = Date.now() + 5000;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for workflow');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function fakeClient(response: Promise<string>, implementation = Promise.resolve('{"status":"completed","summary":"Done","commitMessage":"feat: add greeting"}'), options: {
+  onImplement?: (directory: string) => Promise<void>;
+  onConflict?: (directory: string) => Promise<void>;
+  onPrompt?: (prompt: string, session: number) => void;
+} = {}) {
+  let count = 0;
+  return {
+    async createSession(config: { workingDirectory: string; agent?: string | { name: string } }) {
+      count++;
+      const current = count;
+      let sends = 0;
+      const handlers = new Map<string, (event: any) => void>();
+      return {
+        sessionId: `fake-${current}`,
+        on(name: string, handler: (event: any) => void) { handlers.set(name, handler); },
+        async sendAndWait(request: { prompt: string }) {
+          options.onPrompt?.(request.prompt, current);
+          const agentName = typeof config.agent === 'string' ? config.agent : config.agent?.name;
+          if (agentName !== 'df-implementer') return { data: { content: await response } };
+          sends++;
+          handlers.get('tool.execution_start')?.({ data: { toolName: 'edit', arguments: { path: 'example' } } });
+          handlers.get('tool.execution_complete')?.({ data: { result: { detailedContent: 'File updated' } } });
+          const result = await implementation;
+          if (JSON.parse(result).status === 'completed') {
+            if (sends === 1) {
+              await (options.onImplement?.(config.workingDirectory) ?? writeFile(join(config.workingDirectory, 'hello.txt'), 'hello\n'));
+            } else {
+              await options.onConflict?.(config.workingDirectory);
+            }
+          }
+          return { data: { content: result } };
+        },
+      };
+    },
+    async stop() { return []; },
+  };
+}
+
+describe('dev-flow', () => {
+  test('lists distinct active sessions and excludes stale registrations', async () => {
+    const { directory, registry } = await setupRegistry('session-a');
+    const other = await registerSession(directory, 'session-b', (error: Error) => { throw error; });
+    cleanup.push(() => other.close());
+    const duplicate = await registerSession(directory, 'session-a', (error: Error) => { throw error; });
+    cleanup.push(() => duplicate.close());
+    await writeFile(join(directory, 'stale.json'), JSON.stringify({ sessionId: 'old', updatedAt: 0 }));
+
+    expect(await registry.list()).toEqual(['session-a', 'session-b']);
+    await other.close();
+    cleanup.pop();
+    cleanup.pop();
+    cleanup.push(() => duplicate.close());
+    expect(await registry.list()).toEqual(['session-a']);
+  });
+
+  test('shares active task output with other Dev Flow sessions', async () => {
+    const { directory, registry } = await setupRegistry('session-a');
+    const other = await registerSession(directory, 'session-b', (error: Error) => { throw error; });
+    cleanup.push(() => other.close());
+    other.setRunProvider(() => [{ id: 'run-b', tasks: [{ status: 'running', output: 'working' }] }]);
+    let runs: any[] = [];
+    for (let attempt = 0; attempt < 30 && runs.length === 0; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      runs = await registry.listRuns();
+    }
+    expect(runs).toEqual([{ id: 'run-b', tasks: [{ status: 'running', output: 'working' }] }]);
+  });
+
+  test('reads project instruction Markdown files and opens them without overwriting', async () => {
+    const projectA = await mkdtemp(join(tmpdir(), 'dev-flow-project-a-'));
+    const projectB = await mkdtemp(join(tmpdir(), 'dev-flow-project-b-'));
+    cleanup.push(() => rm(projectA, { recursive: true, force: true }));
+    cleanup.push(() => rm(projectB, { recursive: true, force: true }));
+    let cwd = projectA;
+    const opened: Array<{ filePath: string; cwd: string }> = [];
+    const store = createProjectInstructions({
+      getWorkingDirectory: async () => cwd,
+      openFile: async (filePath, workingDirectory) => { opened.push({ filePath, cwd: workingDirectory }); },
+    });
+    expect(await store.read()).toEqual({ setup: '', implementation: '', integration: '' });
+
+    const instructionDirectory = join(projectA, '.github', 'agent-instructions');
+    await mkdir(instructionDirectory, { recursive: true });
+    await writeFile(join(instructionDirectory, 'dev-flow-implementation.md'), 'Keep compatibility.\n');
+    expect(await store.read()).toEqual({ setup: '', implementation: 'Keep compatibility.\n', integration: '' });
+    expect(await store.open('setup')).toMatchObject({
+      step: 'setup',
+      relativePath: '.github/agent-instructions/dev-flow-setup.md',
+      existed: false,
+    });
+    expect(await readFile(join(instructionDirectory, 'dev-flow-setup.md'), 'utf8')).toBe('');
+    const projectRoot = await realpath(projectA);
+    expect(opened).toEqual([{ filePath: join(projectRoot, '.github', 'agent-instructions', 'dev-flow-setup.md'), cwd: projectRoot }]);
+
+    await writeFile(join(instructionDirectory, 'dev-flow-setup.md'), 'Keep the existing file.\n');
+    expect((await store.open('setup')).existed).toBe(true);
+    expect(await readFile(join(instructionDirectory, 'dev-flow-setup.md'), 'utf8')).toBe('Keep the existing file.\n');
+    await expect(store.open('unknown')).rejects.toMatchObject({ statusCode: 400 });
+
+    cwd = projectB;
+    expect(await store.read()).toEqual({ setup: '', implementation: '', integration: '' });
+  });
+
+  test('serves the static flow and live session list at a private URL', async () => {
+    const { registry } = await setupRegistry('session-a');
+    const server = createServer(() => registry.list(), 'session-a');
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    expect(await server.open()).toBe(url);
+
+    const html = await fetch(url);
+    expect(html.status).toBe(200);
+    const page = await html.text();
+    expect(page).toContain('aria-label="Repository Setup, Implementation, Integration"');
+    expect(page).toContain('<p class="sidebar-version">v0.0.1-alpha</p>');
+    expect(page).toContain('.flow-links > path { fill: none; stroke: #7a94ba;');
+    expect(page).toContain('<path id="entry-link"></path>');
+    expect(page).toContain('<path id="exit-link"></path>');
+    expect(page).not.toContain('id="start-node"');
+    expect(page).not.toContain('id="finish-node"');
+    expect(page).toContain('const flowResizeObserver = new ResizeObserver');
+    expect(page).toContain('.agent.collapsed .agent-header');
+    expect(page).toContain("repositoryAgent.classList.toggle('collapsed', setupStatus === 'pending')");
+    expect(page).toContain('.repository-agent { grid-column: 1; grid-row: 1; }');
+    expect(page).toContain('.implementation-agent { grid-column: 3; grid-row: 1; }');
+    expect(page).not.toContain('Prompt Critique');
+    expect(page).not.toContain('critique');
+    expect(page.indexOf('<h3>Repository Setup</h3>')).toBeLessThan(page.indexOf('<h3>Implementation</h3>'));
+    expect(page.indexOf('<h3>Implementation</h3>')).toBeLessThan(page.indexOf('<h3>Integration</h3>'));
+    expect(page).toContain('.integration-agent { grid-column: 3; grid-row: 2; }');
+    expect(page).toContain('id="queue-form"');
+    expect(page).toContain('data-instruction-step="setup"');
+    expect(page).toContain('data-instruction-step="implementation"');
+    expect(page).toContain('data-instruction-step="integration"');
+    expect(page).toContain("fetch('instructions/open'");
+    expect(page).not.toContain('instructions-form');
+    expect(page).not.toContain('Save instructions');
+    expect(page).toContain('id="queue-list"');
+    expect(page).toContain('queue-actions');
+    expect(page).toContain('updateQueue(entry, action)');
+    expect(page).toContain('Dev Flow runs them one at a time.');
+    const sessions = await fetch(`${url}sessions`);
+    expect(await sessions.json()).toEqual({ sessions: ['session-a'], currentSession: 'session-a' });
+    expect((await fetch(new URL('/', url))).status).toBe(404);
+    expect((await fetch(url, { method: 'POST' })).status).toBe(405);
+  });
+
+  test('reports registry failures instead of returning an empty session list', async () => {
+    const server = createServer(async () => { throw new Error('registry unavailable'); }, 'session-a');
+    cleanup.push(() => server.close());
+    const response = await fetch(`${await server.open()}sessions`);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'Could not read sessions: registry unavailable' });
+  });
+
+  test('opens the live app in the browser and reuses its server', async () => {
+    const { registry } = await setupRegistry('session-a');
+    const server = createServer(() => registry.list(), 'session-a');
+    cleanup.push(() => server.close());
+    const launches: Array<[string, string[]]> = [];
+    const launch = async (command: string, args: string[]) => { launches.push([command, args]); };
+    const url = await openDevFlow(server, launch, 'darwin');
+    expect(await openDevFlow(server, launch, 'linux')).toBe(url);
+    expect(launches).toEqual([['open', [url]], ['xdg-open', [url]]]);
+    expect((await fetch(url)).status).toBe(200);
+  });
+
+  test('reports browser launch failures with the app URL', async () => {
+    const server = createServer(async () => [], 'session-a');
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    const launch = async () => { throw new Error('launcher failed'); };
+    await expect(openDevFlow(server, launch, 'darwin')).rejects.toThrow(`launcher failed. Open ${url} manually.`);
+  });
+
+  test('runs queued prompts sequentially and tracks their runs', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    let resolveFirstName!: (value: string) => void;
+    const firstName = new Promise<string>((resolve) => { resolveFirstName = resolve; });
+    let clientCount = 0;
+    const prompts: string[] = [];
+    const workflow = createTestWorkflow({
+      createClient: () => {
+        const index = clientCount++;
+        const name = index === 0 ? firstName : Promise.resolve(['feature/queued-third', 'feature/queued-second'][index - 1]);
+        return fakeClient(name, undefined, { onPrompt: (prompt) => prompts.push(prompt) });
+      },
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const tool = createQueueTool(() => workflow);
+    const first = JSON.parse(await tool.handler({ prompt: 'First prompt' }));
+    const second = JSON.parse(await tool.handler({ prompt: 'Second prompt' }));
+    const third = workflow.enqueue('Third prompt');
+    const removed = workflow.enqueue('Remove me');
+    expect(first).toMatchObject({ status: 'running', runId: workflow.list()[0].id });
+    expect(second).toMatchObject({ status: 'pending', runId: null });
+    expect(workflow.moveQueuedTask(third.id, 'up')).toMatchObject({ id: third.id });
+    expect(workflow.listQueue().map((item) => item.prompt)).toEqual(['First prompt', 'Third prompt', 'Second prompt', 'Remove me']);
+    workflow.moveQueuedTask(third.id, 'down');
+    expect(workflow.listQueue().map((item) => item.prompt)).toEqual(['First prompt', 'Second prompt', 'Third prompt', 'Remove me']);
+    workflow.moveQueuedTask(third.id, 'up');
+    workflow.moveQueuedTask(removed.id, 'down');
+    expect(workflow.listQueue().map((item) => item.prompt)).toEqual(['First prompt', 'Third prompt', 'Second prompt', 'Remove me']);
+    expect(workflow.removeQueuedTask(removed.id)).toMatchObject({ id: removed.id });
+    expect(workflow.listQueue().map((item) => item.id)).toEqual([first.queueId, third.id, second.queueId]);
+    expect(() => workflow.moveQueuedTask(first.queueId, 'up')).toThrow('Only pending prompts can be changed.');
+    expect(() => workflow.removeQueuedTask('missing')).toThrow('Queued prompt not found.');
+    expect(() => workflow.moveQueuedTask(second.queueId, 'sideways')).toThrow('Direction must be up or down.');
+    await expect(tool.handler({ prompt: '  ' })).rejects.toThrow();
+    expect(workflow.listQueue().map((item) => item.status)).toEqual(['running', 'pending', 'pending']);
+    expect(workflow.list()).toHaveLength(1);
+    expect(() => workflow.start('Direct start')).toThrow('already running');
+
+    resolveFirstName('feature/queued-first');
+    await waitFor(() => workflow.listQueue().every((item) => item.status === 'done' || item.status === 'failed'));
+    expect(workflow.listQueue().map((item) => item.status)).toEqual(['done', 'done', 'done']);
+    expect(workflow.list().map((run) => run.branch)).toEqual(['feature/queued-first', 'feature/queued-third', 'feature/queued-second']);
+    expect(prompts.some((prompt) => prompt.includes('Request:\nSecond prompt'))).toBe(true);
+    expect(workflow.listQueue().map((item) => item.runId)).toEqual(workflow.list().map((run) => run.id));
+  });
+
+  test('queues a chat request behind a directly started flow', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    let resolveFirstName!: (value: string) => void;
+    const firstName = new Promise<string>((resolve) => { resolveFirstName = resolve; });
+    let clientCount = 0;
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(clientCount++ === 0 ? firstName : Promise.resolve('feature/queued-after-direct')),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    workflow.start('Direct prompt');
+    const tool = createQueueTool(() => workflow);
+    const queued = JSON.parse(await tool.handler({ prompt: 'Queued prompt' }));
+    expect(queued).toMatchObject({ status: 'pending', runId: null });
+    expect(workflow.list()).toHaveLength(1);
+
+    resolveFirstName('feature/direct-first');
+    await waitFor(() => workflow.listQueue()[0].status === 'done' || workflow.listQueue()[0].status === 'failed');
+    expect(workflow.listQueue()[0].status).toBe('done');
+    expect(workflow.list().map((run) => run.branch)).toEqual(['feature/direct-first', 'feature/queued-after-direct']);
+  });
+
+  test('tracks naming and creates and verifies the branch in a new session', async () => {
+    const { directory, remote, worktreeDirectory } = await setupRepository();
+    let resolveName!: (value: string) => void;
+    let time = 1000;
+    const name = new Promise<string>((resolve) => { resolveName = resolve; });
+    const prompts: string[] = [];
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(name, undefined, { onPrompt: (prompt) => prompts.push(prompt) }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      getProjectInstructions: async () => ({ setup: 'Use the feature prefix.', implementation: "Follow this project's conventions.", integration: '' }),
+      onError: (error: Error) => { throw error; },
+      now: () => time,
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Add login');
+    expect(run.tasks.map((task: { label: string }) => task.label)).toEqual([
+      'Create a branch name', 'Pull from default branch', 'Create branch and worktree',
+    ]);
+    expect(run.integration.map((task: { label: string }) => task.label)).toEqual([
+      'Commit changes', 'Merge default branch', 'Push branch', 'Create the PR', 'Merge the PR when all checks pass',
+      'Pull latest changes from main',
+    ]);
+    expect(run.tasks.map((task: { status: string }) => task.status)).toEqual(['running', 'pending', 'pending']);
+    expect(run.tasks[0].startedAt).toBe(1000);
+    expect(run.tasks.map((task: { startedAt: number | null }) => task.startedAt)).toEqual([1000, null, null]);
+    expect(run.tasks[0].finishedAt).toBeNull();
+    expect(run).not.toHaveProperty('critique');
+    expect(() => workflow.start('Another request')).toThrow('already running');
+    time = 4500;
+    resolveName('feature/add-login');
+    await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+    expect(run.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
+    expect(run.tasks.map((task: { finishedAt: number | null }) => task.finishedAt)).toEqual([4500, 4500, 4500]);
+    expect(run.tasks[2].startedAt).toBe(4500);
+    expect(run.tasks[0].output).toContain('feature/add-login');
+    expect(prompts[0]).toContain('Generate one short git branch name');
+    expect(prompts[0]).toContain('Request:\nAdd login');
+    expect(prompts[1]).toContain("Follow this project's conventions.");
+    expect(run.tasks[1].output).toContain('refs/remotes/origin/main');
+    expect(run.tasks[2].output).toContain('git worktree add -b feature/add-login');
+    expect((await git('git', ['branch', '--show-current'], { cwd: directory })).stdout.trim()).toBe('main');
+    expect((await git('git', ['branch', '--show-current'], { cwd: run.cwd })).stdout.trim()).toBe('feature/add-login');
+    await waitFor(() => run.implementation.status === 'done');
+    expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
+    expect((await git('git', ['--git-dir', remote, 'rev-parse', 'refs/heads/feature/add-login'])).stdout.trim())
+      .toBe((await git('git', ['rev-parse', 'HEAD'], { cwd: run.cwd })).stdout.trim());
+    expect((await git('git', ['log', '-1', '--format=%B'], { cwd: run.cwd })).stdout)
+      .toContain('Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>');
+    expect(run.implementation.output).toContain('File updated');
+    expect(run.implementation.sessionId).toBe('fake-2');
+  });
+
+  test('rejects invalid names and shows git failures without completing the task', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('not a valid name')),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+      now: () => 6000,
+    });
+    cleanup.push(() => workflow.close());
+    const invalid = workflow.start('A request');
+    await waitFor(() => invalid.tasks[0].status === 'failed');
+    expect(invalid.tasks[0].output).toContain('invalid branch name');
+    expect(invalid.tasks[0].finishedAt).toBe(6000);
+    expect(invalid.tasks[1].status).toBe('pending');
+    expect(invalid.tasks[2].status).toBe('pending');
+    expect(invalid.implementation.status).toBe('pending');
+    const duplicateWorkflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('main')),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => duplicateWorkflow.close());
+    const duplicate = duplicateWorkflow.start('A request');
+    await waitFor(() => duplicate.tasks[2].status === 'failed');
+    expect(duplicate.tasks[0].status).toBe('done');
+    expect(duplicate.tasks[2].output).toContain('already exists');
+    expect(duplicate.implementation.status).toBe('pending');
+  });
+
+  test('runs implementation only after setup and reports a blocked implementation', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    let finish!: (value: string) => void;
+    const implementation = new Promise<string>((resolve) => { finish = resolve; });
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/blocked'), implementation),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Implement the request');
+    expect(run.implementation.status).toBe('pending');
+    await waitFor(() => run.implementation.status === 'running');
+    expect(run.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
+    expect(() => workflow.start('Another request')).toThrow('already running');
+    finish('{"status":"blocked","summary":"Missing requirement","commitMessage":""}');
+    await waitFor(() => run.implementation.status === 'failed');
+    expect(run.implementation.output).toContain('Missing requirement');
+    expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
+  });
+
+  test('rejects a dirty checkout without creating a branch', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    await writeFile(join(directory, 'personal.txt'), 'existing work');
+    let clients = 0;
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      createClient: () => { clients++; return fakeClient(Promise.resolve('feature/dirty')); },
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Implement a change');
+    await waitFor(() => run.tasks[0].status === 'failed');
+    expect(run.tasks[0].output).toContain('checkout must be clean');
+    expect(clients).toBe(1);
+    expect(await readFile(join(directory, 'personal.txt'), 'utf8')).toBe('existing work');
+  });
+
+  test('creates the worktree from the latest origin default branch', async () => {
+    const { directory, remote, root, worktreeDirectory } = await setupRepository();
+    const contributor = join(root, 'contributor');
+    await git('git', ['clone', remote, contributor]);
+    await git('git', ['config', 'user.name', 'Test'], { cwd: contributor });
+    await git('git', ['config', 'user.email', 'test@example.com'], { cwd: contributor });
+    await writeFile(join(contributor, 'default.txt'), 'latest default\n');
+    await git('git', ['add', 'default.txt'], { cwd: contributor });
+    await git('git', ['commit', '-m', 'Default branch update'], { cwd: contributor });
+    await git('git', ['push', 'origin', 'main'], { cwd: contributor });
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/latest-default')),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Create a greeting');
+    await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+    expect(run.tasks[1].status).toBe('done');
+    expect(await readFile(join(run.cwd, 'default.txt'), 'utf8')).toBe('latest default\n');
+    expect(run.integration[5].status).toBe('done');
+  });
+
+  test('merges the origin default branch even when it is named master', async () => {
+    const { directory, remote, worktreeDirectory } = await setupRepository();
+    await git('git', ['branch', 'master'], { cwd: directory });
+    await git('git', ['push', 'origin', 'master'], { cwd: directory });
+    await git('git', ['--git-dir', remote, 'symbolic-ref', 'HEAD', 'refs/heads/master']);
+    await git('git', ['checkout', 'master'], { cwd: directory });
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/master-base')),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Create a greeting');
+    await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+    expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
+    expect(run.integration[1].output).toContain('refs/remotes/origin/master');
+  });
+
+  test('does not merge a pull request when its checks fail', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const ghCalls: string[][] = [];
+    const runGh = async (_command: string, args: string[]) => {
+      ghCalls.push(args);
+      if (args[1] === 'create') return { stdout: 'https://github.com/test/repo/pull/42\n', stderr: '' };
+      if (args[1] === 'checks') throw new Error('checks failed');
+      return { stdout: '', stderr: '' };
+    };
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/check-failure')),
+      getWorkingDirectory: async () => directory,
+      runGh,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Create a greeting');
+    await waitFor(() => run.integration[4].status === 'failed');
+    expect(run.integration.map((task: { status: string }) => task.status))
+      .toEqual(['done', 'done', 'done', 'done', 'failed', 'pending']);
+    expect(ghCalls.map((args) => args.slice(0, 2))).toEqual([['pr', 'create'], ['pr', 'checks']]);
+    expect(run.integration[4].output).toContain('checks failed');
+  });
+
+  test('pulls the latest main after merging a pull request without checks', async () => {
+    const { directory, remote, worktreeDirectory } = await setupRepository();
+    const ghCalls: string[][] = [];
+    const runGh = async (_command: string, args: string[], options: { cwd: string }) => {
+      ghCalls.push(args);
+      if (args[1] === 'create') return { stdout: 'https://github.com/test/repo/pull/42\n', stderr: '' };
+      if (args[1] === 'checks') throw new Error("no checks reported on the 'feature/no-checks' branch");
+      if (args[1] === 'merge') {
+        const head = (await git('git', ['rev-parse', 'HEAD'], { cwd: options.cwd })).stdout.trim();
+        await git('git', ['--git-dir', remote, 'update-ref', 'refs/heads/main', head]);
+      }
+      return { stdout: '', stderr: '' };
+    };
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/no-checks')),
+      getWorkingDirectory: async () => directory,
+      runGh,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Create a greeting');
+    await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+    expect(run.integration.map((task: { status: string }) => task.status))
+      .toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
+    expect(ghCalls.map((args) => args.slice(0, 2))).toEqual([['pr', 'create'], ['pr', 'checks'], ['pr', 'merge']]);
+    expect(run.integration[5].output).toContain('git pull --ff-only origin main');
+    expect(await readFile(join(directory, 'hello.txt'), 'utf8')).toBe('hello\n');
+  });
+
+  test('asks the implementation agent to resolve conflicts before pushing', async () => {
+    const { directory, remote, root, worktreeDirectory } = await setupRepository();
+    const contributor = join(root, 'contributor');
+    await git('git', ['clone', remote, contributor]);
+    await git('git', ['config', 'user.name', 'Test'], { cwd: contributor });
+    await git('git', ['config', 'user.email', 'test@example.com'], { cwd: contributor });
+    let finishImplementation!: (value: string) => void;
+    const implementation = new Promise<string>((resolve) => { finishImplementation = resolve; });
+    let resolveConflict!: () => void;
+    const conflictGate = new Promise<void>((resolve) => { resolveConflict = resolve; });
+    let conflictsRequested = 0;
+    const conflictPrompts: string[] = [];
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/conflict'), implementation, {
+        onPrompt: (prompt) => conflictPrompts.push(prompt),
+        onImplement: (worktree) => writeFile(join(worktree, 'shared.txt'), 'ours\n'),
+        onConflict: async (worktree) => {
+          conflictsRequested++;
+          await conflictGate;
+          await writeFile(join(worktree, 'shared.txt'), 'resolved\n');
+        },
+      }),
+      getWorkingDirectory: async () => directory,
+      getProjectInstructions: async () => ({ setup: '', implementation: '', integration: 'Preserve the remote release notes.' }),
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Change shared file');
+    await waitFor(() => run.implementation.status === 'running');
+    await writeFile(join(contributor, 'shared.txt'), 'theirs\n');
+    await git('git', ['add', 'shared.txt'], { cwd: contributor });
+    await git('git', ['commit', '-m', 'Remote change'], { cwd: contributor });
+    await git('git', ['push', 'origin', 'main'], { cwd: contributor });
+    finishImplementation('{"status":"completed","summary":"Done","commitMessage":"feat: change shared file"}');
+    await waitFor(() => conflictsRequested === 1 || run.integration[1].status === 'failed');
+    expect(conflictsRequested).toBe(1);
+    expect(conflictPrompts.at(-1)).toContain('Preserve the remote release notes.');
+    expect(run.implementation.status).toBe('running');
+    expect(run.integration[1].status).toBe('running');
+    expect(run.integration[2].status).toBe('pending');
+    resolveConflict();
+    await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+    expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
+    expect((await git('git', ['--git-dir', remote, 'show', 'refs/heads/feature/conflict:shared.txt'])).stdout).toBe('resolved\n');
+    expect((await git('git', ['log', '-1', '--format=%B'], { cwd: run.cwd })).stdout)
+      .toContain('Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>');
+  });
+
+  test('does not push when the push command fails', async () => {
+    const { directory, remote, worktreeDirectory } = await setupRepository();
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/push-fails')),
+      getWorkingDirectory: async () => directory,
+      runGit: async (command: string, args: string[], options: any) => {
+        if (args[0] === 'push') throw new Error('push denied');
+        return git(command, args, options);
+      },
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Create a greeting');
+    await waitFor(() => run.integration[2].status === 'failed');
+    expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'failed', 'pending', 'pending', 'pending']);
+    expect(run.integration[2].output).toContain('push denied');
+    await expect(git('git', ['--git-dir', remote, 'rev-parse', '--verify', 'refs/heads/feature/push-fails'])).rejects.toThrow();
+  });
+
+  test('leaves push pending when conflict resolution fails', async () => {
+    const calls: string[] = [];
+    let committed = false;
+    const run = {
+      cwd: '/repo',
+      branch: 'feature/test',
+      integration: [
+        { status: 'pending', output: '' },
+        { status: 'pending', output: '' },
+        { status: 'pending', output: '' },
+      ],
+    };
+    await integrate({
+      run,
+      git: async (cwd: string, args: string[]) => {
+        calls.push(args.join(' '));
+        if (args[0] === 'branch') return cwd === '/base' ? 'main\n' : 'feature/test\n';
+        if (args[0] === 'rev-parse') return 'head\n';
+        if (args[0] === 'commit') committed = true;
+        if (args[0] === 'status') return committed ? '' : '?? file\0';
+        if (args[0] === 'ls-remote') return 'ref: refs/heads/main\tHEAD\n';
+        if (args[0] === 'merge') throw new Error('conflict');
+        if (args.includes('--diff-filter=U')) return 'shared.txt\0';
+        return '';
+      },
+      initialHead: 'head',
+      sourceDirectory: '/base',
+      commitMessage: 'feat: test',
+      resolveConflicts: async () => { throw new Error('cannot resolve'); },
+      now: () => 1,
+      isClosed: () => false,
+    });
+    expect(run.integration.map((task) => task.status)).toEqual(['done', 'failed', 'pending']);
+    expect(run.integration[1].output).toContain('cannot resolve');
+    expect(calls.some((call) => call.startsWith('push '))).toBe(false);
+  });
+
+
+  test('opens project instruction Markdown files through same-origin requests', async () => {
+    const value = { setup: '', implementation: '', integration: '' };
+    const opened: string[] = [];
+    const workflow = {
+      instructions: async () => value,
+      openInstruction: async (step: string) => {
+        opened.push(step);
+        return { step, relativePath: '.github/agent-instructions/dev-flow-' + step + '.md', existed: false };
+      },
+      context: async () => '/repo',
+    };
+    const server = createServer(async () => [], 'session-a', workflow);
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    expect(await (await fetch(url + 'instructions')).json()).toEqual({ instructions: value, cwd: '/repo' });
+    const open = (origin: string, body: unknown) => fetch(url + 'instructions/open', {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    expect((await open('https://untrusted.example', { step: 'setup' })).status).toBe(403);
+    expect(opened).toEqual([]);
+    expect((await open(new URL(url).origin, { step: 'not-a-step' })).status).toBe(400);
+    expect(opened).toEqual([]);
+    const response = await open(new URL(url).origin, { step: 'implementation' });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      step: 'implementation',
+      relativePath: '.github/agent-instructions/dev-flow-implementation.md',
+      existed: false,
+      cwd: '/repo',
+    });
+    expect(opened).toEqual(['implementation']);
+  });
+
+  test('accepts multiple same-origin queue submissions and lists queue state', async () => {
+    const items: Array<{ id: string; prompt: string; status: string; runId: string | null }> = [];
+    const workflow = {
+      enqueue(prompt: string) {
+        const item = { id: `queue-${items.length + 1}`, prompt, status: 'pending', runId: null };
+        items.push(item);
+        return item;
+      },
+      listQueue() { return items; },
+      moveQueuedTask(id: string, direction: string) {
+        const index = items.findIndex((item) => item.id === id);
+        const neighborIndex = index + (direction === 'up' ? -1 : 1);
+        const neighbor = items[neighborIndex];
+        if (index < 0 || !neighbor) return items[index];
+        [items[index], items[neighborIndex]] = [neighbor, items[index]];
+        return items.find((item) => item.id === id);
+      },
+      removeQueuedTask(id: string) {
+        const index = items.findIndex((item) => item.id === id);
+        return index < 0 ? undefined : items.splice(index, 1)[0];
+      },
+    };
+    const server = createServer(async () => [], 'session-a', workflow);
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    const submit = (prompt: string, origin: string) => fetch(`${url}queue`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+    });
+
+    expect(await (await fetch(`${url}queue`)).json()).toEqual([]);
+    expect((await submit('Rejected prompt', 'https://untrusted.example')).status).toBe(403);
+    expect((await submit('First prompt', new URL(url).origin)).status).toBe(202);
+    expect((await submit('Second prompt', new URL(url).origin)).status).toBe(202);
+    expect(await (await fetch(`${url}queue`)).json()).toEqual(items);
+    expect(items.map((item) => item.prompt)).toEqual(['First prompt', 'Second prompt']);
+    const move = (id: string, direction: string, origin = new URL(url).origin) => fetch(`${url}queue/${id}/move`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direction }),
+    });
+    expect((await move('queue-2', 'up', 'https://untrusted.example')).status).toBe(403);
+    expect((await move('queue-2', 'up')).status).toBe(200);
+    expect(items.map((item) => item.prompt)).toEqual(['Second prompt', 'First prompt']);
+    expect((await move('queue-2', 'down')).status).toBe(200);
+    expect(items.map((item) => item.prompt)).toEqual(['First prompt', 'Second prompt']);
+    expect((await move('queue-2', 'up')).status).toBe(200);
+    const remove = await fetch(`${url}queue/queue-1`, {
+      method: 'DELETE',
+      headers: { Origin: new URL(url).origin, 'Content-Type': 'application/json' },
+    });
+    expect(remove.status).toBe(200);
+    expect(await remove.json()).toMatchObject({ id: 'queue-1' });
+    expect(items.map((item) => item.prompt)).toEqual(['Second prompt']);
+  });
+
+  test('accepts same-origin JSON prompts and rejects cross-origin requests', async () => {
+    const prompts: string[] = [];
+    const workflow = {
+      start(prompt: string) { prompts.push(prompt); return { id: 'run' }; },
+      list() { return [{ id: 'run' }]; },
+      context: async () => '/repo',
+    };
+    const server = createServer(async () => [], 'session-a', workflow);
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    const submit = (origin: string) => fetch(`${url}runs`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Build something' }),
+    });
+    expect((await submit('https://untrusted.example')).status).toBe(403);
+    expect(prompts).toEqual([]);
+    expect((await submit(new URL(url).origin)).status).toBe(202);
+    expect(prompts).toEqual(['Build something']);
+    expect(await (await fetch(`${url}runs`)).json()).toEqual({ runs: [{ id: 'run' }], cwd: '/repo' });
+  });
+
+});

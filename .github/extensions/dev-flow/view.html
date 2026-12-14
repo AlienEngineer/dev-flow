@@ -1,0 +1,552 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dev Flow</title>
+  <style>
+    :root { color-scheme: dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0b1018; color: #e8edf5; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    .layout { display: flex; align-items: flex-start; min-height: 100vh; }
+    .sidebar { display: flex; flex-direction: column; width: 268px; height: 100vh; flex: 0 0 268px; position: sticky; top: 0; overflow-y: auto; padding: 24px 16px; border-right: 1px solid #263449; background: #0e1520; }
+    .sidebar-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .eyebrow { color: #91a5c4; font-size: 12px; font-weight: 700; letter-spacing: .15em; }
+    .count { color: #b8c8df; background: #1d293b; border-radius: 999px; padding: 2px 8px; font-size: 11px; font-weight: 700; }
+    .hint { color: #9baac0; font-size: 12px; line-height: 1.45; }
+    .sidebar-hint { margin: 8px 0 16px; }
+    .sidebar-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+    .sidebar-version { margin: auto 0 0; padding-top: 24px; color: #71819a; font-size: 11px; }
+    button { font: inherit; color: inherit; cursor: pointer; }
+    .sidebar-list button { width: 100%; padding: 10px 12px; text-align: left; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; background: #121a26; border: 1px solid #263449; border-radius: 8px; transition: border-color .15s, background .15s; }
+    .sidebar-list button:hover { border-color: #466185; background: #162131; }
+    .sidebar-list button[aria-pressed="true"] { border-color: #518ef0; background: #14243b; }
+    button:focus-visible, .graph-scroll:focus-visible { outline: 2px solid #74a9ff; outline-offset: 3px; }
+    main { flex: 1; min-width: 0; max-width: 1600px; margin: 0 auto; padding: 32px 24px; }
+    .heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    h1 { margin: 16px 0; font-size: clamp(26px, 5vw, 40px); letter-spacing: -.04em; }
+    h2, h3, p { margin-top: 0; }
+    .subtitle { color: #9baac0; line-height: 1.6; }
+    .connection { flex-shrink: 0; padding: 8px 12px; border-radius: 24px; background: #253044; color: #b8c8df; font-size: 12px; }
+    .connection.live { color: #85edb5; background: #14372b; }
+    .context { display: flex; flex-wrap: wrap; margin: 24px 0; }
+    .context span { color: #b8c8df; background: #151e2b; border-radius: 6px; padding: 8px 10px; font-size: 12px; overflow-wrap: anywhere; }
+    .instruction-status { min-height: 18px; margin: 0 0 16px; color: #9baac0; font-size: 12px; overflow-wrap: anywhere; }
+    .instruction-status.error { color: #ffc2c2; }
+    .prompt-queue { padding: 20px; margin: 0 0 24px; border: 1px solid #29374b; border-radius: 12px; background: #151e2b; }
+    .prompt-queue h2 { margin: 0 0 8px; font-size: 14px; }
+    .prompt-form { display: grid; gap: 10px; }
+    .prompt-form textarea { width: 100%; min-height: 100px; resize: vertical; padding: 10px; color: #e8edf5; background: #0e1520; border: 1px solid #263449; border-radius: 6px; font: inherit; font-size: 13px; line-height: 1.5; }
+    .prompt-form button { justify-self: start; padding: 8px 12px; border: 1px solid #466185; border-radius: 6px; background: #14243b; }
+    .prompt-form button:disabled { cursor: wait; opacity: .6; }
+    #queue-status { min-height: 18px; margin: 0; color: #9baac0; font-size: 12px; }
+    #queue-status.error { color: #ffc2c2; }
+    .queue-list { display: grid; gap: 8px; margin: 16px 0 0; padding: 0; list-style: none; }
+    .queue-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid #263449; border-radius: 8px; background: #0e1520; }
+    .queue-prompt { min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; }
+    .queue-state { flex-shrink: 0; color: #91a5c4; font-size: 11px; text-transform: capitalize; }
+    .queue-state.running { color: #b0cfff; }
+    .queue-state.done { color: #8aebba; }
+    .queue-state.failed, .queue-state.blocked { color: #ffc2c2; }
+    .queue-meta { display: grid; justify-items: end; gap: 8px; flex-shrink: 0; }
+    .queue-actions { display: flex; gap: 4px; }
+    .queue-actions button { padding: 4px 6px; border: 1px solid #466185; border-radius: 5px; background: #14243b; font-size: 11px; }
+    .queue-actions button:disabled { cursor: default; opacity: .5; }
+    .summary { padding: 22px; margin-bottom: 24px; border: 1px solid #29374b; border-radius: 12px; background: #151e2b; }
+    .summary-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    .summary-heading strong { font-size: 14px; }
+    .summary-count { color: #91a5c4; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .summary p { margin: 8px 0 16px; color: #9baac0; font-size: 13px; line-height: 1.45; }
+    .progress-track { height: 6px; overflow: hidden; border-radius: 8px; background: #29374b; }
+    .progress-bar { width: 0; height: 100%; background: #74a9ff; transition: width .3s; }
+    .section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+    .section-heading h2 { margin: 0; font-size: 14px; }
+    .section-heading p { margin: 0; }
+    .graph-scroll { overflow-x: auto; border: 1px solid #263449; border-radius: 12px; background: #0e1520; }
+    .flow { position: relative; display: grid; grid-template-columns: 300px 44px 300px; grid-template-rows: auto auto; row-gap: 24px; align-content: center; justify-content: center; width: max-content; min-width: 100%; min-height: 300px; padding: 32px 24px; }
+    .flow-links { position: absolute; z-index: 0; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+    .flow-links > path { fill: none; stroke: #7a94ba; stroke-width: 2; marker-end: url(#flow-arrow); }
+    .repository-agent { grid-column: 1; grid-row: 1; }
+    .implementation-agent { grid-column: 3; grid-row: 1; }
+    .integration-agent { grid-column: 3; grid-row: 2; }
+    .agent { position: relative; z-index: 1; width: 300px; padding: 16px; border: 1px solid #263449; border-radius: 8px; background: #121a26; }
+    .agent-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+    .agent-header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .instruction-edit { padding: 4px 6px; border: 1px solid #466185; border-radius: 5px; background: #14243b; font-size: 10px; }
+    .instruction-edit:hover { border-color: #74a9ff; }
+    .instruction-edit:disabled { cursor: wait; opacity: .6; }
+    .agent-number { display: inline-block; margin-bottom: 9px; padding: 3px 6px; border-radius: 4px; color: #8a9bb3; background: #202c3f; font-size: 10px; font-weight: 700; }
+    .agent h3 { margin: 0; font-size: 14px; line-height: 1.35; }
+    .agent-label { margin: 5px 0 0; color: #97b4dc; font: 11px ui-monospace, monospace; }
+    .agent.collapsed { padding: 10px 12px; }
+    .agent.collapsed .agent-header { align-items: center; margin-bottom: 0; }
+    .agent.collapsed .agent-number, .agent.collapsed .agent-label, .agent.collapsed .status, .agent.collapsed .tasks-label, .agent.collapsed .agent-tasks { display: none; }
+    .status { padding: 4px 6px; border-radius: 4px; color: #a7b5cb; background: #263246; font-size: 9px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+    .status.running { color: #b0cfff; background: #224c85; }
+    .status.waiting { color: #ffe2a3; background: #59451d; }
+    .status.done { color: #8aebba; background: #173e30; }
+    .status.failed, .status.blocked { color: #ffc2c2; background: #632428; }
+    .tasks-label { margin: 0 0 4px; color: #8a9bb3; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    .task { display: flex; align-items: center; gap: 8px; min-height: 38px; border-top: 1px solid #263449; font-size: 12px; }
+    .task button { flex: 1; min-width: 0; padding: 9px 0; text-align: left; line-height: 1.35; border: 0; background: transparent; }
+    .task button:hover { text-decoration: underline; text-underline-offset: 3px; }
+    .task-time { flex-shrink: 0; font-size: 11px; font-variant-numeric: tabular-nums; color: #9baac0; }
+    .spinner { width: 14px; height: 14px; flex-shrink: 0; border: 2px solid #547566; border-top-color: #75e9a6; border-radius: 50%; animation: spin .8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+    .task.running { color: #75e9a6; }
+    .task.waiting { color: #ffe2a3; }
+    .task.waiting::after { content: 'Answer questions'; font-size: 10px; }
+    .task.done { color: #75e9a6; }
+    .task.failed, .task.blocked { color: #ff9595; }
+    .task.blocked::after { content: 'Needs clarification'; font-size: 10px; }
+    .details { margin-top: 24px; padding: 20px; border: 1px solid #29374b; border-radius: 12px; background: #151e2b; }
+    .details h2 { margin: 8px 0 0; font-size: 14px; }
+    pre { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 14px 0 0; padding: 14px; color: #b8c8df; background: #0e1520; border: 1px solid #263449; border-radius: 8px; font-size: 12px; line-height: 1.6; }
+    #error { margin: 14px 0 0; color: #ffc2c2; font-size: 12px; overflow-wrap: anywhere; }
+    @media (max-width: 720px) {
+      .layout { flex-direction: column; }
+      .sidebar { position: static; width: 100%; height: auto; flex: none; border-right: 0; border-bottom: 1px solid #263449; }
+      main { padding: 24px 16px; }
+      .heading { align-items: flex-start; }
+      .connection { margin-top: 18px; }
+      .flow { min-height: 260px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar" aria-label="Dev Flow sessions">
+      <div class="sidebar-heading"><span class="eyebrow">SESSIONS</span><span id="session-count" class="count">0</span></div>
+      <p class="hint sidebar-hint">Pick an active session to view its flow.</p>
+      <ul id="sessions" class="sidebar-list" aria-label="Active sessions"></ul>
+      <p id="error" role="alert" hidden></p>
+      <p class="sidebar-version">v0.0.1-alpha</p>
+    </aside>
+    <main>
+      <header>
+        <div class="eyebrow">COPILOT DEV FLOW</div>
+        <div class="heading"><h1>Development flow</h1><span id="connection" class="connection">Connecting</span></div>
+        <p class="subtitle">Follow repository setup, implementation, and integration as work progresses.</p>
+        <div class="context"><span id="selection">Select a session.</span></div>
+        <p class="hint">Project instructions are Markdown files in <code>.github/agent-instructions/</code>; commit changes before starting a flow.</p>
+      </header>
+      <p id="instruction-status" class="instruction-status" role="status" aria-live="polite"></p>
+      <section class="prompt-queue" aria-labelledby="queue-heading">
+        <h2 id="queue-heading">Prompt queue</h2>
+        <p class="hint">Add multiple requests. Dev Flow runs them one at a time.</p>
+        <form id="queue-form" class="prompt-form">
+          <label class="hint" for="queue-prompt">Prompt</label>
+          <textarea id="queue-prompt" name="prompt" maxlength="10000" required placeholder="Describe the change to implement"></textarea>
+          <button type="submit">Add to queue</button>
+          <p id="queue-status" role="status" aria-live="polite"></p>
+        </form>
+        <ul id="queue-list" class="queue-list" aria-label="Queued prompts"></ul>
+      </section>
+      <section class="summary" aria-label="Flow progress">
+        <div class="summary-heading"><strong id="progress-label">Waiting for task activity</strong><span id="progress-count" class="summary-count">0 / 10 tasks</span></div>
+        <p id="progress-detail">Select a session to view its progress.</p>
+        <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
+      </section>
+      <div class="section-heading"><h2>Agent flow</h2><p class="hint">Select a task to view its output</p></div>
+      <div class="graph-scroll" tabindex="0" aria-label="Scrollable agent flow diagram">
+        <div class="flow" aria-label="Repository Setup, Implementation, Integration">
+          <svg class="flow-links" aria-hidden="true">
+            <defs><marker id="flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7a94ba"></path></marker></defs>
+            <path id="entry-link"></path><path id="setup-link"></path><path id="implementation-link"></path><path id="exit-link"></path>
+          </svg>
+          <div class="agent repository-agent">
+            <div class="agent-header">
+              <div><span class="agent-number">01</span><h3>Repository Setup</h3><p class="agent-label">repository setup agent</p></div>
+              <div class="agent-header-actions"><span id="agent-status" class="status">Pending</span><button type="button" class="instruction-edit" data-instruction-step="setup" aria-label="Edit Repository setup instructions" title="Open .github/agent-instructions/dev-flow-setup.md">Edit .md</button></div>
+            </div>
+            <p class="tasks-label">Tasks</p>
+            <div id="tasks" class="agent-tasks"></div>
+          </div>
+          <div class="agent implementation-agent">
+            <div class="agent-header">
+              <div><span class="agent-number">02</span><h3>Implementation</h3><p class="agent-label">implementation agent</p></div>
+              <div class="agent-header-actions"><span id="implementation-status" class="status">Pending</span><button type="button" class="instruction-edit" data-instruction-step="implementation" aria-label="Edit Implementation instructions" title="Open .github/agent-instructions/dev-flow-implementation.md">Edit .md</button></div>
+            </div>
+            <p class="tasks-label">Tasks</p>
+            <div id="implementation-tasks" class="agent-tasks"></div>
+          </div>
+          <div class="agent integration-agent">
+            <div class="agent-header">
+              <div><span class="agent-number">03</span><h3>Integration</h3><p class="agent-label">integration agent</p></div>
+              <div class="agent-header-actions"><span id="integration-status" class="status">Pending</span><button type="button" class="instruction-edit" data-instruction-step="integration" aria-label="Edit Integration instructions" title="Open .github/agent-instructions/dev-flow-integration.md">Edit .md</button></div>
+            </div>
+            <p class="tasks-label">Tasks</p>
+            <div id="integration-tasks" class="agent-tasks"></div>
+          </div>
+        </div>
+      </div>
+      <section id="details" class="details" hidden>
+        <span class="eyebrow">TASK OUTPUT</span>
+        <h2 id="details-title"></h2>
+        <pre id="details-output"></pre>
+      </section>
+    </main>
+  </div>
+  <script>
+    const list = document.getElementById('sessions');
+    const selection = document.getElementById('selection');
+    const error = document.getElementById('error');
+    const tasks = document.getElementById('tasks');
+    const implementationTasks = document.getElementById('implementation-tasks');
+    const integrationTasks = document.getElementById('integration-tasks');
+    const details = document.getElementById('details');
+    const detailsTitle = document.getElementById('details-title');
+    const detailsOutput = document.getElementById('details-output');
+    const connection = document.getElementById('connection');
+    const sessionCount = document.getElementById('session-count');
+    const agentStatus = document.getElementById('agent-status');
+    const implementationStatus = document.getElementById('implementation-status');
+    const integrationStatus = document.getElementById('integration-status');
+    const repositoryAgent = document.querySelector('.repository-agent');
+    const implementationAgent = document.querySelector('.implementation-agent');
+    const integrationAgent = document.querySelector('.integration-agent');
+    const flow = document.querySelector('.flow');
+    const flowLinks = document.querySelector('.flow-links');
+    const progressLabel = document.getElementById('progress-label');
+    const progressDetail = document.getElementById('progress-detail');
+    const progressCount = document.getElementById('progress-count');
+    const progressBar = document.getElementById('progress-bar');
+    const instructionStatus = document.getElementById('instruction-status');
+    const queueForm = document.getElementById('queue-form');
+    const queueList = document.getElementById('queue-list');
+    const queueStatus = document.getElementById('queue-status');
+    let selected;
+    let selectedRun;
+    let selectedTask;
+    let currentSessionId;
+    let runs = [];
+    let queuedPrompts = [];
+    let renderedSessions = '';
+    const initialTasks = [
+      { id: 'name', label: 'Create a branch name', status: 'pending', output: '' },
+      { id: 'pull', label: 'Pull from default branch', status: 'pending', output: '' },
+      { id: 'branch', label: 'Create branch and worktree', status: 'pending', output: '' },
+    ];
+    const initialImplementation = { id: 'implementation', label: 'Implement request', status: 'pending', output: '' };
+    const initialIntegration = [
+      { id: 'commit', label: 'Commit changes', status: 'pending', output: '' },
+      { id: 'merge', label: 'Merge default branch', status: 'pending', output: '' },
+      { id: 'push', label: 'Push branch', status: 'pending', output: '' },
+      { id: 'create-pr', label: 'Create the PR', status: 'pending', output: '' },
+      { id: 'merge-pr', label: 'Merge the PR when all checks pass', status: 'pending', output: '' },
+      { id: 'pull-main', label: 'Pull latest changes from main', status: 'pending', output: '' },
+    ];
+    async function refresh() {
+      try {
+        const [response, runResponse, queueResponse] = await Promise.all([
+          fetch('sessions', { cache: 'no-store' }),
+          fetch('runs', { cache: 'no-store' }),
+          fetch('queue', { cache: 'no-store' }),
+        ]);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (!runResponse.ok) throw new Error(`HTTP ${runResponse.status}`);
+        const runData = await runResponse.json();
+        if (!queueResponse.ok) throw new Error(`HTTP ${queueResponse.status}`);
+        queuedPrompts = await queueResponse.json();
+        currentSessionId = data.currentSession;
+        const previousRunIds = new Set(runs.map((run) => run.id));
+        runs = runData.runs;
+        sessionCount.textContent = String(new Set([...data.sessions, ...runs.map((run) => run.id)]).size);
+        if (!data.sessions.includes(selected)) {
+          selected = data.sessions.includes(data.currentSession) ? data.currentSession : data.sessions[0];
+        }
+        const newRun = runs.find((run) => run.ownerSessionId === data.currentSession && !previousRunIds.has(run.id));
+        if (newRun && !selectedRun && selected === data.currentSession) {
+          selectedRun = newRun.id;
+          selectedTask = undefined;
+        }
+        const sessionKey = JSON.stringify([data.sessions, data.currentSession, runs.map(({ id, branch }) => [id, branch])]);
+        if (sessionKey !== renderedSessions) {
+          list.replaceChildren();
+          for (const id of data.sessions) {
+            if (runs.some((run) => run.id === id)) continue;
+            const item = document.createElement('li');
+            const button = document.createElement('button');
+            button.dataset.sessionId = id;
+            button.textContent = id === data.currentSession ? `${id} (current)` : id;
+            button.setAttribute('aria-pressed', String(id === selected));
+            button.addEventListener('click', () => { selected = id; selectedRun = undefined; selectedTask = undefined; renderSelection(); });
+            item.append(button);
+            list.append(item);
+          }
+          for (const run of runs) {
+            const item = document.createElement('li');
+            const button = document.createElement('button');
+            button.dataset.runId = run.id;
+            button.textContent = run.branch || run.id;
+            button.addEventListener('click', () => { selectedRun = run.id; selectedTask = undefined; renderSelection(); });
+            item.append(button);
+            list.append(item);
+          }
+          renderedSessions = sessionKey;
+        }
+        error.hidden = true;
+        renderQueue();
+        connection.textContent = 'Live';
+        connection.classList.add('live');
+        renderSelection();
+      } catch (failure) {
+        error.textContent = `Unable to update sessions: ${failure.message}`;
+        error.hidden = false;
+        connection.textContent = 'Disconnected';
+        connection.classList.remove('live');
+      }
+    }
+    function renderQueue() {
+      queueList.replaceChildren();
+      const pending = queuedPrompts.filter((entry) => entry.status === 'pending');
+      for (const entry of queuedPrompts) {
+        const item = document.createElement('li');
+        item.className = 'queue-item';
+        const prompt = document.createElement('p');
+        prompt.className = 'queue-prompt';
+        prompt.textContent = entry.prompt;
+        const status = document.createElement('span');
+        status.className = `queue-state ${entry.status}`;
+        status.textContent = entry.status;
+        status.setAttribute('aria-label', `Prompt ${entry.status}`);
+        const meta = document.createElement('div');
+        meta.className = 'queue-meta';
+        meta.append(status);
+        if (entry.status === 'pending') {
+          const actions = document.createElement('div');
+          actions.className = 'queue-actions';
+          const position = pending.indexOf(entry);
+          for (const [action, label, disabled] of [
+            ['up', 'Up', position === 0],
+            ['down', 'Down', position === pending.length - 1],
+            ['remove', 'Remove', false],
+          ]) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = label;
+            button.setAttribute('aria-label', `${label} prompt: ${entry.prompt}`);
+            button.disabled = disabled;
+            button.addEventListener('click', () => updateQueue(entry, action));
+            actions.append(button);
+          }
+          meta.append(actions);
+        }
+        item.append(prompt, meta);
+        queueList.append(item);
+      }
+    }
+    async function updateQueue(entry, action) {
+      queueStatus.classList.remove('error');
+      queueStatus.textContent = action === 'remove' ? 'Removing prompt...' : `Moving prompt ${action}...`;
+      queueList.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+      try {
+        const moving = action === 'up' || action === 'down';
+        const url = `queue/${encodeURIComponent(entry.id)}` + (moving ? '/move' : '');
+        const response = await fetch(url, {
+          method: moving ? 'POST' : 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          ...(moving ? { body: JSON.stringify({ direction: action }) } : {}),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        queueStatus.textContent = action === 'remove' ? 'Prompt removed from the queue.' : `Prompt moved ${action}.`;
+        await refresh();
+      } catch (failure) {
+        queueStatus.textContent = `Unable to update queue: ${failure.message}`;
+        queueStatus.classList.add('error');
+      } finally {
+        renderQueue();
+      }
+    }
+    function elapsed(task) {
+      if (typeof task.startedAt !== 'number') return '--:--';
+      const end = typeof task.finishedAt === 'number' ? task.finishedAt : Date.now();
+      const seconds = Math.max(0, Math.floor((end - task.startedAt) / 1000));
+      const hours = Math.floor(seconds / 3600);
+      const minutes = Math.floor(seconds / 60) % 60;
+      const remainder = String(seconds % 60).padStart(2, '0');
+      return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${remainder}` : `${minutes}:${remainder}`;
+    }
+    function stageStatus(stageTasks) {
+      if (stageTasks.some((task) => task.status === 'failed')) return 'failed';
+      if (stageTasks.some((task) => task.status === 'blocked')) return 'blocked';
+      if (stageTasks.some((task) => task.status === 'waiting')) return 'waiting';
+      if (stageTasks.some((task) => task.status === 'running')) return 'running';
+      return stageTasks.length && stageTasks.every((task) => task.status === 'done') ? 'done' : 'pending';
+    }
+    function drawFlowLinks() {
+      const bounds = flow.getBoundingClientRect();
+      flowLinks.setAttribute('viewBox', `0 0 ${flow.clientWidth} ${flow.clientHeight}`);
+      const nodes = {
+        setup: repositoryAgent,
+        implementation: implementationAgent,
+        integration: integrationAgent,
+      };
+      const point = (node, side) => {
+        const box = node.getBoundingClientRect();
+        return {
+          x: (side === 'left' ? box.left : side === 'right' ? box.right : (box.left + box.right) / 2) - bounds.left,
+          y: (side === 'top' ? box.top : side === 'bottom' ? box.bottom : (box.top + box.bottom) / 2) - bounds.top,
+        };
+      };
+      const setupRight = point(nodes.setup, 'right');
+      const implementationBottom = point(nodes.implementation, 'bottom');
+      const setupLeft = point(nodes.setup, 'left');
+      const integrationRight = point(nodes.integration, 'right');
+      const links = [
+        ['entry-link', { x: 0, y: setupLeft.y }, setupLeft],
+        ['setup-link', setupRight, point(nodes.implementation, 'left')],
+        ['implementation-link', implementationBottom, point(nodes.integration, 'top')],
+        ['exit-link', integrationRight, { x: flow.clientWidth, y: integrationRight.y }],
+      ];
+      for (const [id, start, end] of links) {
+        document.getElementById(id).setAttribute('d', `M ${start.x} ${start.y} L ${end.x} ${end.y}`);
+      }
+    }
+    const flowResizeObserver = new ResizeObserver(() => requestAnimationFrame(drawFlowLinks));
+    for (const node of [flow, repositoryAgent, implementationAgent, integrationAgent]) flowResizeObserver.observe(node);
+    function renderTasks(container, stageTasks) {
+      const key = JSON.stringify(stageTasks.map(({ id, status }) => [id, status, selectedTask === id]));
+      if (container.dataset.status !== key) {
+        container.replaceChildren();
+        for (const task of stageTasks) {
+          const row = document.createElement('div');
+          row.className = `task ${task.status}`;
+          row.dataset.taskId = task.id;
+          const button = document.createElement('button');
+          button.setAttribute('aria-label', `${task.label}: ${task.status}. Show output.`);
+          button.textContent = task.label;
+          button.addEventListener('click', () => {
+            selectedTask = task.id;
+            renderSelection();
+          });
+          const time = document.createElement('span');
+          time.className = 'task-time';
+          time.setAttribute('aria-label', 'Elapsed time');
+          row.append(button, time);
+          if (task.status === 'running') {
+            const spinner = document.createElement('span');
+            spinner.className = 'spinner';
+            spinner.setAttribute('role', 'status');
+            spinner.setAttribute('aria-label', 'Running');
+            row.append(spinner);
+          }
+          container.append(row);
+        }
+        container.dataset.status = key;
+      }
+      for (const row of container.querySelectorAll('.task')) {
+        const task = stageTasks.find((entry) => entry.id === row.dataset.taskId);
+        row.querySelector('.task-time').textContent = elapsed(task);
+      }
+    }
+    function renderSelection() {
+      const run = runs.find((entry) => entry.id === selectedRun);
+      selection.textContent = run
+        ? `Session: ${run.id}${run.cwd ? ` · ${run.cwd}` : ''}`
+        : selected ? `Session: ${selected}` : 'No active sessions reporting.';
+      for (const button of list.querySelectorAll('button')) {
+        button.setAttribute('aria-pressed', String(run ? button.dataset.runId === selectedRun : button.dataset.sessionId === selected));
+      }
+      const setupTasks = run?.tasks || initialTasks;
+      const implementationTask = run?.implementation || initialImplementation;
+      const integration = run?.integration || initialIntegration;
+      const currentTasks = [...setupTasks, implementationTask, ...integration];
+      const completed = currentTasks.filter((task) => task.status === 'done').length;
+      const failed = currentTasks.find((task) => task.status === 'failed');
+      const running = currentTasks.find((task) => task.status === 'running');
+      const status = stageStatus(currentTasks);
+      const setupStatus = stageStatus(setupTasks);
+      const implStatus = stageStatus([implementationTask]);
+      const integrationState = stageStatus(integration);
+      repositoryAgent.classList.toggle('collapsed', setupStatus === 'pending');
+      implementationAgent.classList.toggle('collapsed', implStatus === 'pending');
+      integrationAgent.classList.toggle('collapsed', integrationState === 'pending');
+      agentStatus.className = `status ${setupStatus}`;
+      agentStatus.textContent = setupStatus === 'done' ? 'Complete' : setupStatus;
+      implementationStatus.className = `status ${implStatus}`;
+      implementationStatus.textContent = implStatus === 'done' ? 'Complete' : implStatus;
+      integrationStatus.className = `status ${integrationState}`;
+      integrationStatus.textContent = integrationState === 'done' ? 'Complete' : integrationState;
+      progressCount.textContent = `${completed} / ${currentTasks.length} tasks`;
+      progressBar.style.width = `${currentTasks.length ? completed / currentTasks.length * 100 : 0}%`;
+      progressLabel.textContent = !run ? 'Waiting for task activity'
+        : status === 'done' ? 'Development flow complete'
+        : status === 'failed' ? 'Development flow failed'
+        : status === 'blocked' ? 'Development flow blocked'
+        : status === 'waiting' ? 'Waiting for your answers'
+        : status === 'running' ? 'Development flow in progress' : 'Development flow pending';
+      const blocked = currentTasks.find((entry) => entry.status === 'blocked');
+      const waiting = currentTasks.find((entry) => entry.status === 'waiting');
+      progressDetail.textContent = waiting ? `${waiting.label} needs clarification. Select the task to answer.`
+        : blocked ? `${blocked.label} is blocked. Select the task to view its output.`
+        : failed ? `${failed.label} failed. Select the task to view its output.`
+        : running ? `${running.label} is running.`
+        : run ? 'Select a task to view its output.' : 'Select a session to view its progress.';
+      renderTasks(tasks, setupTasks);
+      renderTasks(implementationTasks, [implementationTask]);
+      renderTasks(integrationTasks, integration);
+      drawFlowLinks();
+      const task = currentTasks.find((entry) => entry.id === selectedTask);
+      details.hidden = !task;
+      if (task) {
+        detailsTitle.textContent = `${task.label} — ${task.status}`;
+        detailsOutput.textContent = task.output || 'No output yet.';
+      }
+    }
+    async function openInstructions(step, button) {
+      button.disabled = true;
+      instructionStatus.classList.remove('error');
+      instructionStatus.textContent = 'Opening project instructions...';
+      try {
+        const response = await fetch('instructions/open', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ step }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+        instructionStatus.textContent = 'Opened ' + data.relativePath + ' in a text editor.' + (data.existed ? '' : ' New file; save it to keep your instructions.');
+      } catch (failure) {
+        instructionStatus.textContent = 'Unable to open project instructions: ' + failure.message;
+        instructionStatus.classList.add('error');
+      } finally {
+        button.disabled = false;
+      }
+    }
+    for (const button of document.querySelectorAll('.instruction-edit')) {
+      button.addEventListener('click', () => openInstructions(button.dataset.instructionStep, button));
+    }
+    queueForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const button = queueForm.querySelector('button[type="submit"]');
+      const prompt = queueForm.elements.namedItem('prompt').value;
+      button.disabled = true;
+      queueStatus.classList.remove('error');
+      queueStatus.textContent = 'Adding prompt...';
+      try {
+        const response = await fetch('queue', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        queueForm.reset();
+        queueStatus.textContent = 'Prompt added to the queue.';
+        await refresh();
+      } catch (failure) {
+        queueStatus.textContent = `Unable to add prompt: ${failure.message}`;
+        queueStatus.classList.add('error');
+      } finally {
+        button.disabled = false;
+      }
+    });
+    refresh();
+    setInterval(refresh, 1000);
+  </script>
+</body>
+</html>
