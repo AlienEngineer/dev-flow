@@ -68,9 +68,9 @@
     .flow-links { position: absolute; z-index: 0; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
     .flow-links > path { fill: none; stroke: #7a94ba; stroke-width: 2; }
     .repository-agent { grid-column: 1; grid-row: 1; width: min(300px, 100%); }
-    .task-planning-agent { grid-column: 1; grid-row: 2; width: min(300px, calc(100% - 20px)); margin-left: 20px; }
-    .implementation-agent { grid-column: 1; grid-row: 3; width: min(300px, calc(100% - 40px)); margin-left: 40px; }
-    .integration-agent { grid-column: 1; grid-row: 4; width: min(300px, calc(100% - 60px)); margin-left: 60px; }
+    .task-planning-agent { grid-column: 1; grid-row: 2; width: min(300px, calc(100% - 32px)); margin-left: 32px; }
+    .implementation-agent { grid-column: 1; grid-row: 3; width: min(300px, calc(100% - 64px)); margin-left: 64px; }
+    .integration-agent { grid-column: 1; grid-row: 4; width: min(300px, calc(100% - 96px)); margin-left: 96px; }
     .agent { position: relative; z-index: 1; padding: 16px; border: 1px solid #263449; border-radius: 8px; background: #121a26; }
     .agent-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
     .agent-header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
@@ -117,9 +117,9 @@
       .heading { align-items: flex-start; }
       .connection { margin-top: 18px; }
       .flow { row-gap: 32px; padding: 24px 16px; }
-      .task-planning-agent { width: min(300px, calc(100% - 16px)); margin-left: 16px; }
-      .implementation-agent { width: min(300px, calc(100% - 32px)); margin-left: 32px; }
-      .integration-agent { width: min(300px, calc(100% - 48px)); margin-left: 48px; }
+      .task-planning-agent { width: min(300px, calc(100% - 24px)); margin-left: 24px; }
+      .implementation-agent { width: min(300px, calc(100% - 48px)); margin-left: 48px; }
+      .integration-agent { width: min(300px, calc(100% - 72px)); margin-left: 72px; }
     }
   </style>
 </head>
@@ -477,21 +477,19 @@
       const point = (node, side) => {
         const box = node.getBoundingClientRect();
         return {
-          x: (side === 'left' ? box.left : side === 'right' ? box.right : (box.left + box.right) / 2) - bounds.left,
-          y: (side === 'top' ? box.top : side === 'bottom' ? box.bottom : (box.top + box.bottom) / 2) - bounds.top,
+          x: (side === 'left' || side === 'bottom-left' ? box.left : side === 'right' ? box.right : (box.left + box.right) / 2) - bounds.left,
+          y: (side === 'top' ? box.top : side === 'bottom' || side === 'bottom-left' ? box.bottom : (box.top + box.bottom) / 2) - bounds.top,
         };
       };
       const setupBottom = point(nodes.setup, 'bottom');
       const planningBottom = point(nodes.planning, 'bottom');
       const links = [
-        ['setup-link', setupBottom, point(nodes.planning, 'left')],
-        ['planning-link', planningBottom, point(nodes.implementation, 'left')],
-        ['implementation-link', point(nodes.implementation, 'bottom'), point(nodes.integration, 'left')],
+        ['setup-link', point(nodes.setup, 'bottom-left'), point(nodes.planning, 'left')],
+        ['planning-link', point(nodes.planning, 'bottom-left'), point(nodes.implementation, 'left')],
+        ['implementation-link', point(nodes.implementation, 'bottom-left'), point(nodes.integration, 'left')],
       ];
       for (const [id, start, end] of links) {
-        const elbowX = end.x - 12;
-        const elbowY = start.y + 20;
-        document.getElementById(id).setAttribute('d', `M ${start.x} ${start.y} L ${start.x} ${elbowY} L ${elbowX} ${elbowY} L ${elbowX} ${end.y} L ${end.x} ${end.y}`);
+        document.getElementById(id).setAttribute('d', `M ${start.x} ${start.y} L ${start.x} ${end.y} L ${end.x} ${end.y}`);
       }
     }
     const flowResizeObserver = new ResizeObserver(() => requestAnimationFrame(drawFlowLinks));
