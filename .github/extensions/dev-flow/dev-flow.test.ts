@@ -215,7 +215,6 @@ describe('dev-flow', () => {
     expect(testWriterResponseSchema.properties.testResults.required).toEqual(['commands', 'passed', 'failed', 'output']);
     expect(testCaseAgent.prompt).toContain('observable expected outcome');
     expect(testCaseAgent.prompt).toContain('Do not edit files, write tests');
-    expect(testCaseResponseSchema.properties.testCases.items.required).toEqual(['id', 'behavior', 'inputs', 'expectedOutcome']);
     expect(implementationAgent.prompt).toContain('Work independently of the Test-case Author');
     expect(implementationAgent.prompt).toContain('Make focused production-code changes only');
     expect(implementationAgent.prompt).toContain('Never create, edit, or delete tests');
@@ -225,6 +224,13 @@ describe('dev-flow', () => {
     expect(taskPlanningAgent.prompt).toContain('Never include a test task or a test-work subtask');
     expect(implementationAgent.prompt).toContain('skip it and return status "skipped"');
   });
+
+  test('requires every test-case response property in the structured output schema', () => {
+    const schema = testCaseResponseSchema.properties.testCases.items;
+    expect(schema.required).toContain('author');
+    expect([...schema.required].sort()).toEqual(Object.keys(schema.properties).sort());
+  });
+
   test('lists distinct active sessions and excludes stale registrations', async () => {
     const { directory, registry } = await setupRegistry('session-a');
     const other = await registerSession(directory, 'session-b', (error: Error) => { throw error; });

@@ -23,7 +23,7 @@ export const testCaseResponseSchema = {
           inputs: { type: 'string', minLength: 1 },
           expectedOutcome: { type: 'string', minLength: 1 },
         },
-        required: ['id', 'behavior', 'inputs', 'expectedOutcome'],
+        required: ['id', 'author', 'behavior', 'inputs', 'expectedOutcome'],
         additionalProperties: false,
       },
     },
