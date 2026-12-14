@@ -18,6 +18,7 @@ export const testCaseResponseSchema = {
         type: 'object',
         properties: {
           id: { type: 'string', minLength: 1 },
+          author: { type: 'string', minLength: 1 },
           behavior: { type: 'string', minLength: 1 },
           inputs: { type: 'string', minLength: 1 },
           expectedOutcome: { type: 'string', minLength: 1 },

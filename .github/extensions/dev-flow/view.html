@@ -697,8 +697,9 @@
       const implementationTask = run?.implementation || initialImplementation;
       const implementationStageTasks = run?.implementation?.tasks?.length ? run.implementation.tasks : [implementationTask];
       const testWriterTask = run?.testWriter || initialTestWriter;
+      const testWriterStageTasks = run?.testWriter?.tasks?.length ? run.testWriter.tasks : [testWriterTask];
       const integration = run?.integration || initialIntegration;
-      const currentTasks = [...setupTasks, planningTask, testCaseTask, ...implementationStageTasks, testWriterTask, ...integration];
+      const currentTasks = [...setupTasks, planningTask, testCaseTask, ...implementationStageTasks, ...testWriterStageTasks, ...integration];
       const completed = currentTasks.filter((task) => ['done', 'skipped'].includes(task.status)).length;
       const failed = currentTasks.find((task) => task.status === 'failed');
       const running = currentTasks.find((task) => task.status === 'running');
@@ -707,7 +708,7 @@
       const planStatus = stageStatus([planningTask]);
       const testCaseState = stageStatus([testCaseTask]);
       const implStatus = stageStatus([implementationTask]);
-      const testWriterState = stageStatus([testWriterTask]);
+      const testWriterState = stageStatus(testWriterStageTasks);
       const integrationState = stageStatus(integration);
       repositoryAgent.classList.toggle('collapsed', setupStatus === 'pending');
       taskPlanningAgent.classList.toggle('collapsed', planStatus === 'pending');
@@ -757,7 +758,7 @@
       renderTasks(planningTasks, [planningTask]);
       renderTasks(testCaseTasks, [testCaseTask]);
       renderTasks(implementationTasks, implementationStageTasks);
-      renderTasks(testWriterTasks, [testWriterTask]);
+      renderTasks(testWriterTasks, testWriterStageTasks);
       renderTasks(integrationTasks, integration);
       renderCost(stageCosts.setup, setupTasks);
       renderCost(stageCosts.planning, [planningTask]);

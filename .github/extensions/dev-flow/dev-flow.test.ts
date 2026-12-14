@@ -976,6 +976,91 @@ describe('dev-flow', () => {
     expect(run.testWriter.implementedCases).toEqual([]);
   });
 
+  test('C1 adds an authored test case as an identifiable Test-writer task', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const testCase = { id: 'C1', behavior: 'Save a draft', inputs: 'Save a draft', expectedOutcome: 'The draft is saved' };
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/writer-case-task'), undefined, {
+        testCases: Promise.resolve(JSON.stringify({ testCases: [testCase] })),
+        testWriter: Promise.resolve(JSON.stringify({
+          status: 'completed', summary: 'Implemented C1', implementedCases: ['C1'], failedCases: [],
+          testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
+        })),
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Create draft tests');
+    await waitFor(() => run.integration[5].status === 'done' || run.testWriter.status === 'failed');
+
+    expect(run.testWriter.tasks).toHaveLength(1);
+    expect(run.testWriter.tasks[0]).toMatchObject({
+      caseId: testCase.id,
+      label: 'Implement test for C1: Save a draft',
+      output: JSON.stringify(testCase, null, 2),
+    });
+  });
+
+  test('C2 adds a separate identifiable Test-writer task for each authored case', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const testCases = [
+      { id: 'C1', behavior: 'Save a draft', inputs: 'Save a draft', expectedOutcome: 'The draft is saved' },
+      { id: 'C2', behavior: 'Submit a form', inputs: 'Submit a form', expectedOutcome: 'The form is submitted' },
+    ];
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/writer-case-tasks'), undefined, {
+        testCases: Promise.resolve(JSON.stringify({ testCases })),
+        testWriter: Promise.resolve(JSON.stringify({
+          status: 'completed', summary: 'Implemented C1 and C2', implementedCases: ['C1', 'C2'], failedCases: [],
+          testResults: { commands: ['bun test'], passed: 2, failed: 0, output: '2 pass' },
+        })),
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Create form tests');
+    await waitFor(() => run.integration[5].status === 'done' || run.testWriter.status === 'failed');
+
+    expect(run.testWriter.tasks).toHaveLength(2);
+    expect(run.testWriter.tasks.map((task: { caseId: string; label: string }) => ({ caseId: task.caseId, label: task.label })))
+      .toEqual([
+        { caseId: 'C1', label: 'Implement test for C1: Save a draft' },
+        { caseId: 'C2', label: 'Implement test for C2: Submit a form' },
+      ]);
+  });
+
+  test('C3 excludes a case authored by someone other than the Test-case Author', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const testCases = [
+      { id: 'C1', behavior: 'Save a draft', inputs: 'Save a draft', expectedOutcome: 'The draft is saved', author: 'dev-flow-test-case-author' },
+      { id: 'C2', behavior: 'Delete a draft', inputs: 'Delete a draft', expectedOutcome: 'The draft is deleted', author: 'another-author' },
+    ];
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/author-filtered-writer-tasks'), undefined, {
+        testCases: Promise.resolve(JSON.stringify({ testCases })),
+        testWriter: Promise.resolve(JSON.stringify({
+          status: 'completed', summary: 'Implemented the Test-case Author case', implementedCases: ['C1'], failedCases: [],
+          testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
+        })),
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Create draft tests from the Test-case Author');
+    await waitFor(() => run.testCase.status === 'failed' || run.integration[5].status === 'done');
+
+    expect(run.testWriter.tasks.map((task: { caseId: string }) => task.caseId)).toEqual(['C1']);
+  });
+
   test('delegates failing-test production fixes to Implementation and reruns tests with Test-writer', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const failureOutput = 'FAIL C1: expected value X, received value Y';
