@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { implementationAgent } from './implementation-agent.mjs';
 import { taskPlanningAgent } from './task-planning-agent.mjs';
+import { testCaseAgent, testCaseResponseSchema } from './test-case-agent.mjs';
+import { testWriterAgent, testWriterResponseSchema } from './test-writer-agent.mjs';
 import { integrate } from './integration-agent.mjs';
 import { createRecoveryStore } from './recovery-store.mjs';
 
@@ -22,7 +24,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
   let recoveryStore;
 
   function runTasks(run) {
-    return [...run.tasks, run.planning, ...(run.implementation.tasks ?? []), run.implementation, ...run.integration];
+    return [...run.tasks, run.planning, run.testCase, ...(run.implementation.tasks ?? []), run.implementation, run.testWriter, ...run.integration];
   }
 
   function markStopped(run) {
@@ -37,6 +39,14 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
   const ready = createRecoveryStore(recoveryDirectory).then(async (store) => {
     recoveryStore = store;
     for (const run of await store.load()) {
+      run.testCase ??= {
+        id: 'test-cases', label: 'Define behavior-focused test cases', status: 'done', output: '',
+        startedAt: null, finishedAt: null, specification: null,
+      };
+      run.testWriter ??= {
+        id: 'test-writer', label: 'Implement and run tests', status: 'done', output: '',
+        startedAt: null, finishedAt: null,
+      };
       if (run.recovery.status === 'running') {
         markStopped(run);
         await store.save(run);
@@ -303,10 +313,13 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       }
       if (!run.implementation.tasks?.length) throw new Error('Recovery state is missing the implementation task list.');
 
+      const needsTestCases = run.testCase.status !== 'done';
+      const needsTestWriter = run.testWriter.status !== 'done';
       const needsImplementation = run.implementation.tasks.some((task) => task.status !== 'done');
       const needsIntegration = run.integration.some((task) => task.status !== 'done');
       let implementationSession;
-      let result = { commitMessage: run.commitMessage };
+      const streamedMessages = new Set();
+      const observedMessages = new Set();
       if (needsImplementation || needsIntegration) {
         implementationSession = await client.createSession({
           sessionId: randomUUID(),
@@ -320,8 +333,6 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         });
         trackAiUsage(implementationSession, run.implementation, () => activeImplementationTask);
         run.implementation.sessionId = implementationSession.sessionId;
-        const streamedMessages = new Set();
-        const observedMessages = new Set();
         implementationSession.on('assistant.message_delta', (event) => {
           streamedMessages.add(event.data.messageId);
           run.implementation.output += event.data.deltaContent;
@@ -344,57 +355,210 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           run.implementation.output += output;
           if (activeImplementationTask) activeImplementationTask.output += output;
         });
-        async function implement(message) {
-          const implementationResponse = await implementationSession.sendAndWait({
-            prompt: message,
-            responseSchema: {
-              type: 'object',
-              properties: {
-                status: { type: 'string', enum: ['completed', 'blocked'] },
-                summary: { type: 'string' },
-                commitMessage: { type: 'string' },
-              },
-              required: ['status', 'summary', 'commitMessage'],
-              additionalProperties: false,
+      }
+
+      async function implement(message) {
+        if (!implementationSession) throw new Error('The implementation session is unavailable.');
+        const implementationResponse = await implementationSession.sendAndWait({
+          prompt: message,
+          responseSchema: {
+            type: 'object',
+            properties: {
+              status: { type: 'string', enum: ['completed', 'blocked'] },
+              summary: { type: 'string' },
+              commitMessage: { type: 'string' },
             },
-          }, 1200000);
-          const result = JSON.parse(implementationResponse?.data?.content ?? '');
-          if (!observedMessages.has(implementationResponse?.data?.messageId) && !streamedMessages.has(implementationResponse?.data?.messageId)) {
-            run.implementation.output += `\n${implementationResponse.data.content}\n`;
-            if (activeImplementationTask) activeImplementationTask.output += `\n${implementationResponse.data.content}\n`;
-          }
-          if (!['completed', 'blocked'].includes(result.status) || typeof result.summary !== 'string' || typeof result.commitMessage !== 'string') {
-            throw new Error('Implementation agent returned an invalid completion result.');
-          }
-          if (result.status !== 'completed') throw new Error(`Implementation blocked: ${result.summary}`);
-          return result;
+            required: ['status', 'summary', 'commitMessage'],
+            additionalProperties: false,
+          },
+        }, 1200000);
+        const result = JSON.parse(implementationResponse?.data?.content ?? '');
+        if (!['completed', 'blocked'].includes(result.status) || typeof result.summary !== 'string' || typeof result.commitMessage !== 'string') {
+          throw new Error('Implementation agent returned an invalid completion result.');
         }
-        if (needsImplementation) {
-          if (run.implementation.status !== 'running') await startStep(run, run.implementation);
-          for (const [index, task] of run.implementation.tasks.entries()) {
-            if (task.status === 'done') continue;
-            current = run.implementation;
-            activeImplementationTask = task;
-            await startStep(run, task);
-            try {
-              result = await implement(`Implement task ${index + 1} of ${run.implementation.tasks.length} in ${worktree} on branch ${run.branch}. Complete this task before moving to the next task. For this invocation, the current task is the requested work; return completed only after it and its checks are complete, even if later tasks remain.${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nOriginal request:\n${prompt}\n\nOrdered implementation tasks:\n${run.planning.tasks.map((plannedTask, plannedIndex) => `${plannedIndex + 1}. ${plannedTask}`).join('\n')}\n\nCurrent task:\n${index + 1}. ${task.label}\n\nImplement only the current task; preserve earlier work and return a commit message summarizing the overall request.`);
-              run.commitMessage = result.commitMessage;
-              await completeStep(run, task);
-            } catch (error) {
-              task.finishedAt = now();
-              task.status = closed ? 'stopped' : 'failed';
-              throw error;
-            }
+        if (result.status !== 'completed') throw new Error(`Implementation blocked: ${result.summary}`);
+        if (!observedMessages.has(implementationResponse?.data?.messageId) && !streamedMessages.has(implementationResponse?.data?.messageId)) {
+          run.implementation.output += `\n${implementationResponse.data.content}\n`;
+          if (activeImplementationTask) activeImplementationTask.output += `\n${implementationResponse.data.content}\n`;
+        }
+        return result;
+      }
+
+      async function runImplementation() {
+        if (run.implementation.status !== 'running') await startStep(run, run.implementation);
+        for (const [index, task] of run.implementation.tasks.entries()) {
+          if (task.status === 'done') continue;
+          current = run.implementation;
+          activeImplementationTask = task;
+          await startStep(run, task);
+          try {
+            const result = await implement(`Implement task ${index + 1} of ${run.implementation.tasks.length} in ${worktree} on branch ${run.branch}. Complete this task before moving to the next task. For this invocation, the current task is the requested work; return completed only after it and its checks are complete, even if later tasks remain.${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nOriginal request:\n${prompt}\n\nOrdered implementation tasks:\n${run.planning.tasks.map((plannedTask, plannedIndex) => `${plannedIndex + 1}. ${plannedTask}`).join('\n')}\n\nCurrent task:\n${index + 1}. ${task.label}\n\nImplement only the current task; preserve earlier work and return a commit message summarizing the overall request.`);
+            run.commitMessage = result.commitMessage;
+            await completeStep(run, task);
+          } catch (error) {
+            task.finishedAt = now();
+            task.status = closed ? 'stopped' : 'failed';
+            throw error;
           }
-        } else if (run.implementation.status !== 'done') {
-          run.implementation.finishedAt ??= now();
-          run.implementation.status = 'done';
         }
         activeImplementationTask = undefined;
         current = run.implementation;
         current.finishedAt = now();
         current.status = 'done';
         await persistRun(run);
+      }
+
+      async function runTestCases() {
+        current = run.testCase;
+        await startStep(run, current);
+        if (closed) throw new Error('Dev Flow is shutting down.');
+        const testCaseSession = await client.createSession({
+          sessionId: randomUUID(),
+          name: 'Dev Flow test-case author',
+          workingDirectory: worktree,
+          agent: testCaseAgent.name,
+          customAgents: [testCaseAgent],
+          availableTools: [],
+          streaming: true,
+        });
+        trackAiUsage(testCaseSession, run.testCase);
+        run.testCase.sessionId = testCaseSession.sessionId;
+        const testCaseResponse = await testCaseSession.sendAndWait({
+          prompt: `Define actionable, user-focused behavior test cases for the following request. Include concrete inputs/actions and observable expected outcomes; do not assume a UI or implementation details. Return only the specified structured case format.${instructions.planning ? `\n\nProject-specific context:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
+          responseSchema: testCaseResponseSchema,
+        }, 1200000);
+        const specification = JSON.parse(testCaseResponse?.data?.content ?? '');
+        if (!specification || typeof specification !== 'object' || Array.isArray(specification) ||
+            !Array.isArray(specification.testCases) || specification.testCases.length < 1 || specification.testCases.length > 30 ||
+            specification.testCases.some((item) => !item || typeof item !== 'object' || Array.isArray(item) ||
+              Object.keys(item).sort().join(',') !== 'behavior,expectedOutcome,id,inputs' ||
+              ['id', 'behavior', 'inputs', 'expectedOutcome'].some((key) => typeof item[key] !== 'string' || !item[key].trim()))) {
+          throw new Error('Test-case agent returned an invalid test-case specification.');
+        }
+        run.testCase.specification = specification;
+        run.testCase.output = JSON.stringify(specification, null, 2);
+        await completeStep(run, run.testCase);
+      }
+
+      if (needsTestCases || needsImplementation) {
+        const parallelResults = await Promise.allSettled([
+          needsTestCases ? runTestCases() : Promise.resolve(),
+          needsImplementation ? runImplementation() : Promise.resolve(),
+        ]);
+        const parallelFailures = parallelResults.flatMap((result, index) => result.status === 'rejected'
+          ? [{ result, task: index === 0 ? run.testCase : run.implementation }]
+          : []);
+        if (parallelFailures.length) {
+          for (const { result, task } of parallelFailures.slice(1)) {
+            task.finishedAt = now();
+            task.status = closed ? 'stopped' : 'failed';
+            task.output += `\nError: ${result.reason?.message ?? result.reason}\n`;
+          }
+          current = parallelFailures[0].task;
+          throw parallelFailures[0].result.reason;
+        }
+      }
+      if (!needsImplementation && run.implementation.status !== 'done') {
+        run.implementation.finishedAt ??= now();
+        run.implementation.status = 'done';
+      }
+
+      if (needsTestWriter) {
+        current = run.testWriter;
+        await startStep(run, current);
+        const testWriterSession = await client.createSession({
+          sessionId: randomUUID(),
+          name: 'Dev Flow test writer',
+          workingDirectory: worktree,
+          agent: testWriterAgent.name,
+          customAgents: [testWriterAgent],
+          availableTools: ['builtin:view', 'builtin:glob', 'builtin:grep', 'builtin:create', 'builtin:edit', 'builtin:bash', 'builtin:read_bash', 'builtin:stop_bash', 'builtin:list_bash'],
+          onPermissionRequest: approveImplementation,
+          streaming: true,
+        });
+        trackAiUsage(testWriterSession, run.testWriter);
+        run.testWriter.sessionId = testWriterSession.sessionId;
+        const caseIds = run.testCase.specification.testCases.map((item) => item.id);
+        async function runTestWriter(message) {
+          const response = await testWriterSession.sendAndWait({
+            prompt: message,
+            responseSchema: testWriterResponseSchema,
+          }, 1200000);
+          const content = response?.data?.content;
+          if (typeof content !== 'string') throw new Error('Test-writer agent returned no completion result.');
+          run.testWriter.output += `${content}\n`;
+          const result = JSON.parse(content);
+          const testResults = result?.testResults;
+          if (!['completed', 'blocked'].includes(result?.status) || typeof result.summary !== 'string' ||
+              !Array.isArray(result.implementedCases) ||
+              result.implementedCases.some((id) => typeof id !== 'string' || !caseIds.includes(id)) ||
+              new Set(result.implementedCases).size !== result.implementedCases.length ||
+              !Array.isArray(result.failedCases) ||
+              result.failedCases.some((id) => typeof id !== 'string' || !caseIds.includes(id)) ||
+              new Set(result.failedCases).size !== result.failedCases.length ||
+              !testResults || !Array.isArray(testResults.commands) ||
+              testResults.commands.some((command) => typeof command !== 'string' || !command.trim()) ||
+              !Number.isInteger(testResults.passed) || testResults.passed < 0 ||
+              !Number.isInteger(testResults.failed) || testResults.failed < 0 || typeof testResults.output !== 'string') {
+            throw new Error('Test-writer agent returned an invalid completion result.');
+          }
+          run.testWriter.summary = result.summary;
+          run.testWriter.implementedCases = result.implementedCases;
+          run.testWriter.failedCases = result.failedCases;
+          run.testWriter.testResults = testResults;
+          return result;
+        }
+
+        async function delegateProductionFix() {
+          const failedCaseIds = run.testWriter.failedCases ?? [];
+          if (!failedCaseIds.length || !run.testWriter.testResults?.output) {
+            throw new Error('Test-writer reported failing tests without the relevant case IDs and test output.');
+          }
+          const failedCases = run.testCase.specification.testCases.filter((item) => failedCaseIds.includes(item.id));
+          current = run.implementation;
+          run.testWriter.fixHandoffAttempted = true;
+          try {
+            await startStep(run, run.implementation);
+            const fix = await implement(`Fix the production-code behavior for these failing user-perspective test cases. The Test-writer owns all test files; do not create, edit, or delete tests, fixtures, snapshots, or test configuration, and do not run tests. Modify production code only.\n\nOriginal request:\n${prompt}\n\nRelevant failing test cases:\n${JSON.stringify(failedCases, null, 2)}\n\nFailing case IDs:\n${JSON.stringify(failedCaseIds)}\n\nFailing test commands:\n${JSON.stringify(run.testWriter.testResults.commands)}\n\nFailing test output (preserve this evidence):\n${run.testWriter.testResults.output}\n\nAddress the observable behavior described by these cases. Return the standard structured Implementation result; do not claim the tests pass because the Test-writer will rerun them.`);
+            run.commitMessage = fix.commitMessage;
+            run.testWriter.productionFixCompleted = true;
+            await completeStep(run, run.implementation);
+          } catch (error) {
+            run.testWriter.finishedAt = now();
+            run.testWriter.status = closed ? 'stopped' : 'failed';
+            run.testWriter.output += `\nImplementation handoff failed: ${error.message}\n`;
+            throw error;
+          }
+          current = run.testWriter;
+        }
+
+        function testRerunPrompt() {
+          return `The Implementation agent has made a production-code fix. Rerun the same relevant tests against the existing test files. Do not edit any files during this rerun. Report the supplied case IDs, exact commands, pass/fail counts, and complete output. If failures remain, return status "blocked" and include their case IDs and complete failure output; do not claim success.\n\nComplete test-case specification:\n${JSON.stringify(run.testCase.specification, null, 2)}\n\nPrevious failing case IDs:\n${JSON.stringify(run.testWriter.failedCases)}\n\nPrevious failing test output:\n${run.testWriter.testResults?.output ?? ''}`;
+        }
+
+        let writerResult;
+        if (run.testWriter.fixHandoffAttempted) {
+          if (!run.testWriter.productionFixCompleted) await delegateProductionFix();
+          current = run.testWriter;
+          writerResult = await runTestWriter(testRerunPrompt());
+        } else {
+          writerResult = await runTestWriter(`Implement tests exclusively from the Test-case agent's complete specification below. Treat every case as a requirement. Run the relevant tests and return all required case and test-result fields.\n\nOriginal request:\n${prompt}\n\nComplete test-case specification:\n${JSON.stringify(run.testCase.specification, null, 2)}`);
+          if (writerResult.testResults.failed > 0) {
+            await delegateProductionFix();
+            current = run.testWriter;
+            writerResult = await runTestWriter(testRerunPrompt());
+          }
+        }
+
+        const missingCases = caseIds.filter((id) => !writerResult.implementedCases.includes(id));
+        if (writerResult.status !== 'completed' || writerResult.testResults.failed > 0 ||
+            writerResult.testResults.passed < 1 || writerResult.testResults.commands.length < 1 || missingCases.length) {
+          const failureDetail = writerResult.testResults.failed > 0
+            ? `\nUnresolved test output:\n${writerResult.testResults.output}`
+            : '';
+          throw new Error(`Test-writer did not complete all specified cases with passing tests: ${writerResult.summary}${failureDetail}`);
+        }
+        await completeStep(run, run.testWriter);
       }
 
       if (needsIntegration) {
@@ -547,7 +711,9 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         { id: 'branch', label: 'Create branch and worktree', status: 'pending', output: '', startedAt: null, finishedAt: null },
       ],
       planning: { id: 'planning', label: 'Define tasks from prompt', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null, tasks: [] },
+      testCase: { id: 'test-cases', label: 'Define behavior-focused test cases', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null, specification: null },
       implementation: { id: 'implementation', label: 'Implement request', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null },
+      testWriter: { id: 'test-writer', label: 'Implement and run tests', status: 'pending', output: '', startedAt: null, finishedAt: null, sessionId: null },
       integration: [
         { id: 'commit', label: 'Commit changes', status: 'pending', output: '', startedAt: null, finishedAt: null },
         { id: 'merge', label: 'Merge default branch', status: 'pending', output: '', startedAt: null, finishedAt: null },
@@ -624,7 +790,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         const { run, completion } = launch(item.prompt);
         item.runId = run.id;
         await completion;
-        const tasks = [...run.tasks, run.planning, run.implementation, ...run.integration];
+        const tasks = [...run.tasks, run.planning, run.testCase, run.implementation, run.testWriter, ...run.integration];
         item.status = tasks.some((task) => task.status === 'failed') ? 'failed'
           : tasks.some((task) => task.status === 'blocked') ? 'blocked' : 'done';
       }
