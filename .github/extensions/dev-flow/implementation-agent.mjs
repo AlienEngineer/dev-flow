@@ -1,5 +1,5 @@
 export const implementationAgent = {
-  name: 'df-implementer',
+  name: 'dev-flow-implementation',
   displayName: 'Implementation',
   description: 'Implement production-code changes for a Dev Flow request.',
   prompt: `Implement the user's request in the supplied repository and branch. When the request includes an ordered implementation task list, complete every task individually in that order; do not skip, combine, or reorder tasks.

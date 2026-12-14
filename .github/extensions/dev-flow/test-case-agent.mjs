@@ -1,5 +1,5 @@
 export const testCaseAgent = {
-  name: 'df-test-case-author',
+  name: 'dev-flow-test-case-author',
   displayName: 'Test-case Author',
   description: 'Specify observable, user-focused behavior cases for a Dev Flow request.',
   prompt: `Define actionable behavior-focused test cases from the user's perspective for the supplied request.

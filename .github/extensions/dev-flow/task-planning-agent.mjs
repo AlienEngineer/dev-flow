@@ -1,7 +1,7 @@
 const model = process.env.DEV_FLOW_TASK_PLANNER_MODEL?.trim();
 
 export const taskPlanningAgent = {
-  name: 'df-task-planner',
+  name: 'dev-flow-task-planning',
   displayName: 'Task Planning',
   description: 'Turn a Dev Flow request into an ordered implementation task list.',
   ...(model ? { model } : {}),

@@ -107,17 +107,17 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
           options.onPrompt?.(request.prompt, current);
           if (options.usage) handlers.get('assistant.usage')?.({ data: options.usage });
           const agentName = typeof config.agent === 'string' ? config.agent : config.agent?.name;
-          if (agentName === 'df-task-planner') {
+          if (agentName === 'dev-flow-task-planning') {
             return { data: { content: await (options.planning ?? Promise.resolve('{"tasks":["Add greeting support"]}')) } };
           }
-          if (agentName === 'df-test-case-author') {
+          if (agentName === 'dev-flow-test-case-author') {
             return { data: { content: await (options.testCases ?? Promise.resolve(JSON.stringify({ testCases: [{ id: 'C1', behavior: 'A valid request returns its result', inputs: 'Submit a valid request with value X', expectedOutcome: 'The result contains value X' }] }))) } };
           }
-          if (agentName === 'df-test-writer') {
+          if (agentName === 'dev-flow-test-writer') {
             const configured = options.testWriterResponses?.[writerSends++];
             return { data: { content: configured ?? await (options.testWriter ?? Promise.resolve(JSON.stringify({ status: 'completed', summary: 'Implemented and ran specified tests', implementedCases: ['C1'], failedCases: [], testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' } }))) } };
           }
-          if (agentName !== 'df-implementer') return { data: { content: await response } };
+          if (agentName !== 'dev-flow-implementation') return { data: { content: await response } };
           sends++;
           handlers.get('tool.execution_start')?.({ data: { toolName: 'edit', arguments: { path: 'example' } } });
           handlers.get('tool.execution_complete')?.({ data: { result: { detailedContent: 'File updated' } } });
@@ -139,7 +139,7 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
 
 describe('dev-flow', () => {
   test('enforces agent ownership boundaries and structured test reports', () => {
-    expect(testWriterAgent.name).toBe('df-test-writer');
+    expect(testWriterAgent.name).toBe('dev-flow-test-writer');
     expect(testWriterAgent.prompt).toContain('Treat every supplied case as a requirement');
     expect(testWriterAgent.prompt).toContain('Modify test files only');
     expect(testWriterAgent.prompt).toContain('Do not create, edit, or delete production source');
@@ -615,7 +615,7 @@ describe('dev-flow', () => {
       .toContain('Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>');
     expect(run.implementation.output).toContain('File updated');
     expect(run.implementation.sessionId).toBe('fake-3');
-    expect(sessions[1]).toMatchObject({ agent: 'df-task-planner', customAgents: [{ name: 'df-task-planner' }], availableTools: [] });
+    expect(sessions[1]).toMatchObject({ agent: 'dev-flow-task-planning', customAgents: [{ name: 'dev-flow-task-planning' }], availableTools: [] });
   });
 
   test('runs test-case authoring concurrently and delays test writing until both agents finish', async () => {
@@ -642,20 +642,20 @@ describe('dev-flow', () => {
     const run = workflow.start('Add greeting support');
     await waitFor(() => run.testCase.status === 'running' && run.implementation.tasks?.[0]?.status === 'running');
     expect(run.testWriter.status).toBe('pending');
-    expect(sessions.some((session) => (typeof session.agent === 'string' ? session.agent : session.agent?.name) === 'df-test-writer')).toBe(false);
+    expect(sessions.some((session) => (typeof session.agent === 'string' ? session.agent : session.agent?.name) === 'dev-flow-test-writer')).toBe(false);
 
     finishTestCases(JSON.stringify(caseSpec));
     await waitFor(() => run.testCase.status === 'done');
     expect(run.implementation.tasks[0].status).toBe('running');
     expect(run.testWriter.status).toBe('pending');
-    expect(sessions.some((session) => (typeof session.agent === 'string' ? session.agent : session.agent?.name) === 'df-test-writer')).toBe(false);
+    expect(sessions.some((session) => (typeof session.agent === 'string' ? session.agent : session.agent?.name) === 'dev-flow-test-writer')).toBe(false);
 
     finishImplementation(JSON.stringify({ status: 'completed', summary: 'Implemented', commitMessage: 'feat: add greeting' }));
     await waitFor(() => run.testWriter.status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
     expect(run.testCase.specification).toEqual(caseSpec);
     expect(writerPrompts).toHaveLength(1);
     expect(writerPrompts[0]).toContain(JSON.stringify(caseSpec, null, 2));
-    expect(sessions.some((session) => (typeof session.agent === 'string' ? session.agent : session.agent?.name) === 'df-test-writer')).toBe(true);
+    expect(sessions.some((session) => (typeof session.agent === 'string' ? session.agent : session.agent?.name) === 'dev-flow-test-writer')).toBe(true);
     await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
     expect(run.testWriter.status).toBe('done');
     expect(run.testWriter.implementedCases).toEqual(['C1']);

@@ -1,5 +1,5 @@
 export const testWriterAgent = {
-  name: 'df-test-writer',
+  name: 'dev-flow-test-writer',
   displayName: 'Test-writer',
   description: 'Implement and run tests exclusively from supplied behavior-focused cases.',
   prompt: `Implement automated tests exclusively from the supplied Test-case specification.
