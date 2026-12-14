@@ -283,7 +283,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         trackAiUsage(planningSession, run.planning);
         current.sessionId = planningSession.sessionId;
         const planningResponse = await planningSession.sendAndWait({
-          prompt: `Define an ordered, request-specific list of actionable implementation tasks for the following request. Make each task independently implementable, include required verification, and order tasks by dependency. Return only the tasks; do not implement them.${instructions.planning ? `\n\nProject-specific task-planning instructions:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
+          prompt: `Define an ordered, request-specific list of actionable implementation tasks for the following request. Make each task independently implementable and order tasks by dependency. Assign only non-test verification to Implementation; the Test-case Author and Test-writer handle tests separately. Do not include tasks to create, edit, delete, or run tests, fixtures, snapshots, or test-only configuration. Return only the tasks; do not implement them.${instructions.planning ? `\n\nProject-specific task-planning instructions:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
           responseSchema: {
             type: 'object',
             properties: {

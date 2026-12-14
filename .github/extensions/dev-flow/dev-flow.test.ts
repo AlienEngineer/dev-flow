@@ -15,6 +15,7 @@ import { createProjectInstructions } from './project-instructions.mjs';
 import { testWriterAgent, testWriterResponseSchema } from './test-writer-agent.mjs';
 import { testCaseAgent, testCaseResponseSchema } from './test-case-agent.mjs';
 import { implementationAgent } from './implementation-agent.mjs';
+import { taskPlanningAgent } from './task-planning-agent.mjs';
 import { updateDevFlow } from './update.mjs';
 
 const git = promisify(execFile);
@@ -139,6 +140,8 @@ describe('dev-flow', () => {
     expect(implementationAgent.prompt).toContain('Make focused production-code changes only');
     expect(implementationAgent.prompt).toContain('Never create, edit, or delete tests');
     expect(implementationAgent.prompt).toContain('do not run tests');
+    expect(taskPlanningAgent.prompt).toContain('Do not assign creating, editing, deleting, or running tests');
+    expect(taskPlanningAgent.prompt).toContain('verification assigned to Implementation must be non-test checks');
   });
   test('lists distinct active sessions and excludes stale registrations', async () => {
     const { directory, registry } = await setupRegistry('session-a');
@@ -539,6 +542,7 @@ describe('dev-flow', () => {
     expect(prompts[0]).toContain('Generate one short git branch name');
     expect(prompts[0]).toContain('Request:\nAdd login');
     expect(prompts[1]).toContain('Keep the task list focused.');
+    expect(prompts[1]).toContain('Do not include tasks to create, edit, delete, or run tests');
     const implementationPrompts = prompts.filter((value) => value.includes('Current task:\n'));
     expect(implementationPrompts[0]).toContain("Follow this project's conventions.");
     expect(implementationPrompts[0]).toContain('1. Inspect the existing login flow');
