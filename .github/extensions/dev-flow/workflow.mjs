@@ -49,6 +49,13 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
     }
   }
 
+  function trackAiUsage(session, task) {
+    session.on('assistant.usage', (event) => {
+      const { inputTokens = 0, outputTokens = 0 } = event.data;
+      task.aiTokenUsage = (task.aiTokenUsage ?? 0) + inputTokens + outputTokens;
+    });
+  }
+
   async function execute(run, prompt) {
     const [naming, pull, branch] = run.tasks;
     let client;
@@ -79,6 +86,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         streaming: true,
         onPermissionRequest: () => ({ kind: 'denied-by-rules', rules: [] }),
       });
+      trackAiUsage(session, naming);
       let streamed = false;
       session.on('assistant.message_delta', (event) => {
         streamed = true;
@@ -146,6 +154,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         availableTools: [],
         streaming: true,
       });
+      trackAiUsage(planningSession, run.planning);
       current.sessionId = planningSession.sessionId;
       const planningResponse = await planningSession.sendAndWait({
         prompt: `Define implementation tasks for the following request. Return only an ordered list of actionable tasks; do not implement them.${instructions.planning ? `\n\nProject-specific task-planning instructions:\n${instructions.planning}` : ''}\n\nRequest:\n${prompt}`,
@@ -182,6 +191,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         onPermissionRequest: approveImplementation,
         streaming: true,
       });
+      trackAiUsage(implementationSession, current);
       current.sessionId = implementationSession.sessionId;
       const streamedMessages = new Set();
       const observedMessages = new Set();
@@ -238,7 +248,11 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, createClient
         isClosed: () => closed,
         resolveConflicts: async (conflicts) => {
           current = run.implementation;
+          if (typeof current.startedAt === 'number' && typeof current.finishedAt === 'number') {
+            current.elapsedMs = (current.elapsedMs ?? 0) + current.finishedAt - current.startedAt;
+          }
           current.startedAt = now();
+          current.finishedAt = null;
           current.status = 'running';
           current.output += '\nResolving merge conflicts.\n';
           try {
