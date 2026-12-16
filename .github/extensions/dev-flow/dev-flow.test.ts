@@ -361,6 +361,7 @@ describe('dev-flow', () => {
     expect(page).toContain('aria-label="Repository Setup, Task Planning, Test-case Author, Implementation, Integration"');
     expect(page).not.toContain('Test-writer');
     expect(page).toContain("removeButton.textContent = 'X';");
+    expect(page).toContain("if (run.recovery?.status !== 'running')");
     expect(page).toContain('X hides live sessions without closing their CLI');
     expect(page).toContain("hideButton.setAttribute('aria-label', 'Hide session: ' + id)");
     expect(page).toContain("fetch('sessions/' + encodeURIComponent(id)");
@@ -597,9 +598,23 @@ describe('dev-flow', () => {
 
     const removal = await fetch(url + 'runs/' + run.id, { method: 'DELETE', headers });
     expect(removal.status).toBe(409);
-    expect(await removal.json()).toEqual({ error: 'Only completed runs can be removed.' });
+    expect(await removal.json()).toEqual({ error: 'Only inactive runs can be removed.' });
     expect(workflow.list().find((entry) => entry.id === run.id)?.recovery.status).toBe('running');
     expect((await (await fetch(url + 'runs')).json()).runs.map((entry: { id: string }) => entry.id)).toContain(run.id);
+  });
+
+  test('removes failed and stopped flow records', async () => {
+    const failed = { ...completedSession('failed-session'), recovery: { status: 'failed', currentStepId: null, lastCompletedStepId: null } };
+    const stopped = { ...completedSession('stopped-session'), recovery: { status: 'stopped', currentStepId: null, lastCompletedStepId: null } };
+    const { url } = await setupRunServer([failed, stopped]);
+    const headers = { Origin: new URL(url).origin, 'Content-Type': 'application/json' };
+
+    for (const id of [failed.id, stopped.id]) {
+      const removal = await fetch(url + 'runs/' + id, { method: 'DELETE', headers });
+      expect(removal.status).toBe(200);
+      expect(await removal.json()).toEqual({ id });
+    }
+    expect((await (await fetch(url + 'runs')).json()).runs).toEqual([]);
   });
 
   test('C4 leaves other sessions unchanged when removal targets a missing session', async () => {

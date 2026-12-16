@@ -54,7 +54,7 @@ export async function createRecoveryStore(directory) {
     await writes.get(runId);
     let release;
     try {
-      release = await claim(runId, 'completed', 'Only completed runs can be removed.');
+      release = await claim(runId, ['failed', 'stopped', 'completed'], 'Only inactive runs can be removed.');
     } catch (error) {
       if (error.code === 'ENOENT') {
         throw Object.assign(new Error('Run not found.'), { statusCode: 404, cause: error });
@@ -128,7 +128,8 @@ export async function createRecoveryStore(directory) {
     }
     try {
       const record = JSON.parse(await readFile(join(directory, runId + '.json'), 'utf8'));
-      if (record?.version !== VERSION || record.run?.id !== runId || record.run.recovery?.status !== expectedState) {
+      const expectedStates = Array.isArray(expectedState) ? expectedState : [expectedState];
+      if (record?.version !== VERSION || record.run?.id !== runId || !expectedStates.includes(record.run.recovery?.status)) {
         throw Object.assign(new Error(stateErrorMessage), { statusCode: 409 });
       }
     } catch (error) {

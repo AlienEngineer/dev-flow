@@ -144,7 +144,7 @@
   <div class="layout">
     <aside class="sidebar" aria-label="Dev Flow sessions">
       <div class="sidebar-heading"><span class="eyebrow">SESSIONS</span><span id="session-count" class="count">0</span></div>
-      <p class="hint sidebar-hint">Pick a session to view its flow. X hides live sessions without closing their CLI, or removes completed flow records.</p>
+      <p class="hint sidebar-hint">Pick a session to view its flow. X hides live sessions without closing their CLI, or removes inactive flow records.</p>
       <ul id="sessions" class="sidebar-list" aria-label="Active sessions"></ul>
       <p id="error" role="alert" hidden></p>
       <div class="sidebar-update">
@@ -408,13 +408,13 @@
             button.dataset.runId = run.id;
             button.addEventListener('click', () => { selectedRun = run.id; selectedTask = undefined; renderSelection(); });
             item.append(button);
-            if (run.recovery?.status === 'completed') {
+            if (run.recovery?.status !== 'running') {
               const removeButton = document.createElement('button');
               removeButton.type = 'button';
               removeButton.className = 'sidebar-remove';
               removeButton.textContent = 'X';
-              removeButton.setAttribute('aria-label', 'Remove completed flow: ' + (run.branch || run.id));
-              removeButton.addEventListener('click', () => removeCompletedRun(run, removeButton));
+              removeButton.setAttribute('aria-label', 'Remove flow: ' + (run.branch || run.id));
+              removeButton.addEventListener('click', () => removeFlow(run, removeButton));
               item.append(removeButton);
             }
             list.append(item);
@@ -456,8 +456,8 @@
         button.disabled = false;
       }
     }
-    async function removeCompletedRun(run, button) {
-      if (run.recovery?.status !== 'completed') return;
+    async function removeFlow(run, button) {
+      if (run.recovery?.status === 'running') return;
       button.disabled = true;
       button.textContent = '...';
       try {
