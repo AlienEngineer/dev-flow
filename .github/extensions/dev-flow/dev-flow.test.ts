@@ -267,6 +267,43 @@ describe('dev-flow', () => {
     expect(runs).toEqual([{ id: 'run-b', tasks: [{ status: 'running', output: 'working' }] }]);
   });
 
+  test('hides live registrations across dashboards without stopping them or hiding their runs', async () => {
+    const { directory, registry } = await setupRegistry('session-a');
+    const other = await registerSession(directory, 'session-b', (error: Error) => { throw error; });
+    cleanup.push(() => other.close());
+    const duplicate = await registerSession(directory, 'session-b', (error: Error) => { throw error; });
+    cleanup.push(() => duplicate.close());
+    other.setRunProvider(() => [{ id: 'run-b' }]);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+
+    await registry.hide('session-b');
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    expect(await registry.list()).toEqual(['session-a']);
+    expect(await other.list()).toEqual(['session-a']);
+    expect(await registry.listRuns()).toEqual([{ id: 'run-b' }]);
+
+    const reopened = await registerSession(directory, 'session-b', (error: Error) => { throw error; });
+    cleanup.push(() => reopened.close());
+    expect(await registry.list()).toEqual(['session-a', 'session-b']);
+  });
+
+  test('hides a session through the dashboard without affecting other sessions', async () => {
+    const { directory, registry } = await setupRegistry('session-a');
+    const other = await registerSession(directory, 'session-b', (error: Error) => { throw error; });
+    cleanup.push(() => other.close());
+    const server = createServer(() => registry.list(), 'session-a', undefined, undefined, undefined, (id: string) => registry.hide(id));
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    const headers = { Origin: new URL(url).origin, 'Content-Type': 'application/json' };
+
+    expect((await fetch(url + 'sessions/session-b', { method: 'DELETE', headers: { ...headers, Origin: 'https://untrusted.example' } })).status).toBe(403);
+    expect((await fetch(url + 'sessions/missing', { method: 'DELETE', headers })).status).toBe(404);
+    const response = await fetch(url + 'sessions/session-b', { method: 'DELETE', headers });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ id: 'session-b' });
+    expect(await (await fetch(url + 'sessions')).json()).toEqual({ sessions: ['session-a'], currentSession: 'session-a' });
+  });
+
   test('reads project instruction Markdown files and opens them without overwriting', async () => {
     const projectA = await mkdtemp(join(tmpdir(), 'dev-flow-project-a-'));
     const projectB = await mkdtemp(join(tmpdir(), 'dev-flow-project-b-'));
@@ -324,7 +361,9 @@ describe('dev-flow', () => {
     expect(page).toContain('aria-label="Repository Setup, Task Planning, Test-case Author, Implementation, Integration"');
     expect(page).not.toContain('Test-writer');
     expect(page).toContain("removeButton.textContent = 'X';");
-    expect(page).toContain('Close live sessions from their own Copilot CLI');
+    expect(page).toContain('X hides live sessions without closing their CLI');
+    expect(page).toContain("hideButton.setAttribute('aria-label', 'Hide session: ' + id)");
+    expect(page).toContain("fetch('sessions/' + encodeURIComponent(id)");
     expect(page).toContain('id="update-button"');
     expect(page.match(/<p class="cost-label">Cost<\/p>/g)).toHaveLength(5);
     expect(page.match(/<span>Total elapsed time<\/span>/g)).toHaveLength(5);

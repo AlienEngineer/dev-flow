@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const HEARTBEAT_MS = 1000;
@@ -39,7 +39,15 @@ export async function registerSession(directory, sessionId, onError) {
         if (typeof value.sessionId !== 'string' || typeof value.updatedAt !== 'number') {
           throw new Error(`Invalid session registry entry: ${name}`);
         }
-        return { value, file: join(directory, name) };
+        const file = join(directory, name);
+        let hidden = false;
+        try {
+          await access(`${file}.hidden`);
+          hidden = true;
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+        return { value, file, hidden };
       } catch (error) {
         if (error.code === 'ENOENT') return null;
         throw error;
@@ -48,29 +56,38 @@ export async function registerSession(directory, sessionId, onError) {
     const now = Date.now();
     const fresh = entries.filter((entry) => entry && now - entry.value.updatedAt < STALE_MS);
     const stale = entries.filter((entry) => entry && now - entry.value.updatedAt >= STALE_MS);
-    await Promise.all(stale.map(async ({ file }) => {
-      try {
-        await unlink(file);
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
-      }
-    }));
-    return fresh.map(({ value }) => value);
+    await Promise.all(stale.flatMap(({ file }) => [file, `${file}.hidden`]).map(removeFile));
+    return fresh;
+  }
+
+  async function removeFile(path) {
+    try {
+      await unlink(path);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
   }
 
   return {
     setRunProvider(provider) { getRuns = provider; },
     async list() {
-      return [...new Set((await entries()).map((entry) => entry.sessionId))].sort();
+      return [...new Set((await entries()).filter((entry) => !entry.hidden).map((entry) => entry.value.sessionId))].sort();
     },
     async listRuns() {
-      return (await entries()).flatMap((entry) => Array.isArray(entry.runs) ? entry.runs : []);
+      return (await entries()).flatMap(({ value }) => Array.isArray(value.runs) ? value.runs : []);
+    },
+    async hide(id) {
+      const matches = (await entries()).filter((entry) => entry.value.sessionId === id);
+      if (!matches.length) throw Object.assign(new Error('Session not found.'), { statusCode: 404 });
+      await Promise.all(matches.map(({ file }) => writeFile(`${file}.hidden`, '', { mode: 0o600 })));
+      return { id };
     },
     async close() {
       closed = true;
       clearInterval(timer);
       await writing;
-      await unlink(file);
+      await removeFile(file);
+      await removeFile(`${file}.hidden`);
     },
   };
 }

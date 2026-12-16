@@ -5,7 +5,7 @@ import { updateDevFlow } from './update.mjs';
 
 const html = await readFile(new URL('./view.html', import.meta.url), 'utf8');
 
-export function createServer(listSessions, currentSession, workflow, listSharedRuns = async () => [], update = updateDevFlow) {
+export function createServer(listSessions, currentSession, workflow, listSharedRuns = async () => [], update = updateDevFlow, hideSession) {
   const token = randomBytes(24).toString('hex');
   const base = `/${token}/`;
   let server;
@@ -106,6 +106,24 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
             response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(item));
           } catch (error) {
             response.writeHead(error.statusCode || 400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: error.message }));
+          }
+        } else if (request.url?.startsWith(`${base}sessions/`) && request.method === 'DELETE' && hideSession) {
+          const origin = `http://127.0.0.1:${server.address().port}`;
+          if (request.headers.origin !== origin || request.headers['content-type'] !== 'application/json') {
+            response.writeHead(403).end();
+            return;
+          }
+          try {
+            const encodedId = request.url.slice(`${base}sessions/`.length);
+            if (!encodedId || encodedId.includes('/')) throw Object.assign(new Error('Invalid session ID.'), { statusCode: 400 });
+            let id;
+            try { id = decodeURIComponent(encodedId); } catch {
+              throw Object.assign(new Error('Session ID must be URL-encoded.'), { statusCode: 400 });
+            }
+            const result = await hideSession(id);
+            response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
+          } catch (error) {
+            response.writeHead(error.statusCode || 500, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: error.message }));
           }
         } else if (request.url?.startsWith(`${base}runs/`) && workflow) {
           const origin = `http://127.0.0.1:${server.address().port}`;
