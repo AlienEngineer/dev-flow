@@ -8,11 +8,10 @@ import { registerSession } from './sessions.mjs';
 import { createRecoveryStore } from './recovery-store.mjs';
 import { createServer } from './server.mjs';
 import { openDevFlow } from './browser.mjs';
-import { createWorkflow } from './workflow.mjs';
+import { createWorkflow, implementationVerificationResponseSchema } from './workflow.mjs';
 import { createQueueTool } from './queue-tool.mjs';
 import { integrate } from './integration-agent.mjs';
 import { createProjectInstructions } from './project-instructions.mjs';
-import { testWriterAgent, testWriterResponseSchema } from './test-writer-agent.mjs';
 import { testCaseAgent, testCaseResponseSchema } from './test-case-agent.mjs';
 import { implementationAgent } from './implementation-agent.mjs';
 import { taskPlanningAgent } from './task-planning-agent.mjs';
@@ -64,7 +63,14 @@ function completedSession(id: string) {
     ownerSessionId: 'session-a',
     recovery: { status: 'completed', currentStepId: null, lastCompletedStepId: 'integration' },
     testCase: { id: 'test-cases', label: 'Define behavior-focused test cases', status: 'done', output: '', startedAt: null, finishedAt: null, specification: null },
-    testWriter: { id: 'test-writer', label: 'Implement and run tests', status: 'done', output: '', startedAt: null, finishedAt: null },
+    implementation: {
+      id: 'implementation', label: 'Implement request', status: 'done', output: '', startedAt: null, finishedAt: null, tasks: [],
+      verification: {
+        id: 'implementation-tests', label: 'Implement tests and run verification', status: 'done', output: '',
+        startedAt: null, finishedAt: null, implementedCases: ['C1'],
+        testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
+      },
+    },
   };
 }
 
@@ -104,10 +110,10 @@ function flowArrowStates(page: string, taskStatus: string) {
   const stageStatus = new Function(`${stageStatusSource}; return stageStatus;`)() as (tasks: Array<{ status: string }>) => string;
   const status = stageStatus([{ status: taskStatus }]);
   const getCompletedLinks = new Function(
-    'setupStatus', 'planStatus', 'testCaseState', 'implStatus', 'testWriterState',
+    'setupStatus', 'planStatus', 'testCaseState', 'implStatus',
     `return ({${completedLinksSource}});`,
   ) as (...statuses: string[]) => Record<string, boolean>;
-  return getCompletedLinks(status, status, status, status, status);
+  return getCompletedLinks(status, status, status, status);
 }
 
 function flowLinkAttributes(page: string, id: string) {
@@ -152,9 +158,8 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
   usage?: { inputTokens: number; outputTokens: number };
   planning?: Promise<string>;
   implementationResponses?: string[];
+  verificationResponses?: string[];
   testCases?: Promise<string>;
-  testWriter?: Promise<string>;
-  testWriterResponses?: string[];
   onSession?: (config: { agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }) => void;
 } = {}) {
   let count = 0;
@@ -164,7 +169,7 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
       count++;
       const current = count;
       let sends = 0;
-      let writerSends = 0;
+      let verificationSends = 0;
       const handlers = new Map<string, (event: any) => void>();
       return {
         sessionId: `fake-${current}`,
@@ -179,14 +184,21 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
           if (agentName === 'dev-flow-test-case-author') {
             return { data: { content: await (options.testCases ?? Promise.resolve(JSON.stringify({ testCases: [{ id: 'C1', behavior: 'A valid request returns its result', inputs: 'Submit a valid request with value X', expectedOutcome: 'The result contains value X' }] }))) } };
           }
-          if (agentName === 'dev-flow-test-writer') {
-            const configured = options.testWriterResponses?.[writerSends++];
-            return { data: { content: configured ?? await (options.testWriter ?? Promise.resolve(JSON.stringify({ status: 'completed', summary: 'Implemented and ran specified tests', implementedCases: ['C1'], failedCases: [], testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' } }))) } };
-          }
           if (agentName !== 'dev-flow-implementation') return { data: { content: await response } };
-          sends++;
           handlers.get('tool.execution_start')?.({ data: { toolName: 'edit', arguments: { path: 'example' } } });
           handlers.get('tool.execution_complete')?.({ data: { result: { detailedContent: 'File updated' } } });
+          if (request.prompt.includes('Test-case specification:\n')) {
+            const caseSpecification = JSON.parse(request.prompt.split('Test-case specification:\n').at(-1) ?? '{"testCases":[]}');
+            const result = options.verificationResponses?.[verificationSends++] ?? JSON.stringify({
+              status: 'completed',
+              summary: 'Implemented the behavior tests and verified the suite',
+              commitMessage: 'feat: add greeting',
+              implementedCases: caseSpecification.testCases.map((testCase: { id: string }) => testCase.id),
+              testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
+            });
+            return { data: { content: result } };
+          }
+          sends++;
           const result = options.implementationResponses?.[sends - 1] ?? await implementation;
           if (JSON.parse(result).status === 'completed') {
             if (sends === 1) {
@@ -204,25 +216,19 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
 }
 
 describe('dev-flow', () => {
-  test('enforces agent ownership boundaries and structured test reports', () => {
-    expect(testWriterAgent.name).toBe('dev-flow-test-writer');
-    expect(testWriterAgent.prompt).toContain('testCases array as the complete ordered task list');
-    expect(testWriterAgent.prompt).toContain('Modify test files only');
-    expect(testWriterAgent.prompt).toContain('Do not create, edit, or delete production source');
-    expect(testWriterAgent.prompt).toContain('Run the relevant tests after editing');
-    expect(testWriterAgent.prompt).toContain('Do not claim success when tests fail');
-    expect(testWriterResponseSchema.required).toEqual(['status', 'summary', 'implementedCases', 'failedCases', 'testResults']);
-    expect(testWriterResponseSchema.properties.testResults.required).toEqual(['commands', 'passed', 'failed', 'output']);
+  test('assigns test changes and verification to Implementation', () => {
     expect(testCaseAgent.prompt).toContain('observable expected outcome');
     expect(testCaseAgent.prompt).toContain('Do not edit files, write tests');
-    expect(implementationAgent.prompt).toContain('Work independently of the Test-case Author');
-    expect(implementationAgent.prompt).toContain('Make focused production-code changes only');
-    expect(implementationAgent.prompt).toContain('Never create, edit, or delete tests');
-    expect(implementationAgent.prompt).toContain('do not run tests');
-    expect(taskPlanningAgent.prompt).toContain('Do not assign creating, editing, deleting, or running tests');
-    expect(taskPlanningAgent.prompt).toContain('verification assigned to Implementation must be non-test checks');
-    expect(taskPlanningAgent.prompt).toContain('Never include a test task or a test-work subtask');
-    expect(implementationAgent.prompt).toContain('skip it and return status "skipped"');
+    expect(implementationAgent.prompt).toContain('Use the Test-case Author\'s behavior specification');
+    expect(implementationAgent.prompt).toContain('Create or update tests');
+    expect(implementationAgent.prompt).toContain('Run relevant tests and checks');
+    expect(taskPlanningAgent.prompt).toContain('Include test-only tasks and subtasks when requested');
+    expect(implementationVerificationResponseSchema.required).toEqual([
+      'status', 'summary', 'commitMessage', 'implementedCases', 'testResults',
+    ]);
+    expect(implementationVerificationResponseSchema.properties.testResults.required).toEqual([
+      'commands', 'passed', 'failed', 'output',
+    ]);
   });
 
   test('requires every test-case response property in the structured output schema', () => {
@@ -240,6 +246,7 @@ describe('dev-flow', () => {
     await writeFile(join(directory, 'stale.json'), JSON.stringify({ sessionId: 'old', updatedAt: 0 }));
 
     expect(await registry.list()).toEqual(['session-a', 'session-b']);
+    await expect(access(join(directory, 'stale.json'))).rejects.toThrow();
     await other.close();
     cleanup.pop();
     cleanup.pop();
@@ -314,25 +321,25 @@ describe('dev-flow', () => {
     const html = await fetch(url);
     expect(html.status).toBe(200);
     const page = await html.text();
-    expect(page).toContain('aria-label="Repository Setup, Task Planning, Test-case Author and Implementation in parallel, Test-writer, Integration"');
+    expect(page).toContain('aria-label="Repository Setup, Task Planning, Test-case Author, Implementation, Integration"');
+    expect(page).not.toContain('Test-writer');
+    expect(page).toContain("removeButton.textContent = 'X';");
+    expect(page).toContain('Close live sessions from their own Copilot CLI');
     expect(page).toContain('id="update-button"');
-    expect(page.match(/<p class="cost-label">Cost<\/p>/g)).toHaveLength(6);
-    expect(page.match(/<span>Total elapsed time<\/span>/g)).toHaveLength(6);
-    expect(page.match(/<span>Total AI token usage<\/span>/g)).toHaveLength(6);
+    expect(page.match(/<p class="cost-label">Cost<\/p>/g)).toHaveLength(5);
+    expect(page.match(/<span>Total elapsed time<\/span>/g)).toHaveLength(5);
+    expect(page.match(/<span>Total AI token usage<\/span>/g)).toHaveLength(5);
     expect(page).toContain("fetch('update'");
     expect(page).toContain('.flow-links > path { fill: none; stroke: #7a94ba;');
     expect(page).toContain('id="setup-link" marker-end="url(#flow-arrow)"');
-    expect(page).toContain('id="planning-test-cases-link" class="delegated" marker-end="url(#flow-arrow)"');
-    expect(page).toContain('id="planning-implementation-link" class="delegated" marker-end="url(#flow-arrow)"');
-    expect(page).toContain('id="test-cases-writer-link" marker-end="url(#flow-arrow)"');
-    expect(page).toContain('id="implementation-writer-link" marker-end="url(#flow-arrow)"');
-    expect(page).toContain('id="writer-integration-link" marker-end="url(#flow-arrow)"');
+    expect(page).toContain('id="planning-test-cases-link" marker-end="url(#flow-arrow)"');
+    expect(page).toContain('id="test-cases-implementation-link" marker-end="url(#flow-arrow)"');
+    expect(page).toContain('id="implementation-integration-link" marker-end="url(#flow-arrow)"');
     expect(page).toContain('<marker id="flow-arrow"');
-    expect(page).toContain("['planning-test-cases-link', point(nodes.planning, 'bottom'), point(nodes.testCases, 'top'), 'start']");
-    expect(page).toContain("['planning-implementation-link', point(nodes.planning, 'bottom'), point(nodes.implementation, 'top'), 'start']");
-    expect(page).toContain("['test-cases-writer-link', point(nodes.testCases, 'bottom'), point(nodes.testWriter, 'top'), 'end']");
-    expect(page).toContain("['implementation-writer-link', point(nodes.implementation, 'bottom'), point(nodes.testWriter, 'top'), 'end']");
-    expect(page).toContain('const routeY = route === \'end\' ? end.y - 12 : start.y + 12;');
+    expect(page).toContain("['planning-test-cases-link', point(nodes.planning, 'bottom'), point(nodes.testCases, 'top')]");
+    expect(page).toContain("['test-cases-implementation-link', point(nodes.testCases, 'bottom'), point(nodes.implementation, 'top')]");
+    expect(page).toContain("['implementation-integration-link', point(nodes.implementation, 'bottom'), point(nodes.integration, 'top')]");
+    expect(page).toContain('const routeY = start.y + 12;');
     expect(page).toContain("document.getElementById(id).setAttribute('d', ['M', start.x, start.y, 'L', start.x, routeY, 'L', end.x, routeY, 'L', end.x, end.y].join(' '));");
     expect(page).toContain('const flowResizeObserver = new ResizeObserver');
     expect(page).toContain('.agent.collapsed .agent-header');
@@ -341,24 +348,20 @@ describe('dev-flow', () => {
     expect(page).toContain('.flow { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(5, auto);');
     expect(page).toContain('.repository-agent { grid-column: 1; grid-row: 1; width: min(300px, 100%); }');
     expect(page).toContain('.task-planning-agent { grid-column: 1; grid-row: 2; width: min(300px, calc(100% - 48px)); margin-left: 48px; }');
-    expect(page).toContain('.parallel-agents { grid-column: 1; grid-row: 3; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));');
+    expect(page).toContain('.test-case-agent { grid-column: 1; grid-row: 3;');
+    expect(page).toContain('.implementation-agent { grid-column: 1; grid-row: 4;');
     expect(page).toContain('<h3>Test-case Author</h3>');
-    expect(page).toContain('<h3>Test-writer</h3>');
-    expect(page).toContain('.test-writer-agent { grid-column: 1; grid-row: 4;');
     expect(page).toContain('const testCaseTask = run?.testCase || initialTestCase;');
-    expect(page).toContain('const testWriterTask = run?.testWriter || initialTestWriter;');
-    expect(page).toContain('...setupTasks, planningTask, testCaseTask, ...implementationStageTasks, testWriterTask, ...integration');
-    expect(page).toContain('run.testCase, run.implementation, run.testWriter');
+    expect(page).toContain('const implementationVerification = run?.implementation?.verification || initialImplementationVerification;');
+    expect(page).toContain('...setupTasks, planningTask, testCaseTask, ...implementationStageTasks, ...integration');
     expect(page).not.toContain('Prompt Critique');
     expect(page).not.toContain('critique');
     expect(page.indexOf('<h3>Repository Setup</h3>')).toBeLessThan(page.indexOf('<h3>Task Planning</h3>'));
     expect(page.indexOf('<h3>Task Planning</h3>')).toBeLessThan(page.indexOf('<h3>Implementation</h3>'));
-    expect(page.indexOf('<h3>Test-case Author</h3>')).toBeLessThan(page.indexOf('<h3>Test-writer</h3>'));
+    expect(page.indexOf('<h3>Test-case Author</h3>')).toBeLessThan(page.indexOf('<h3>Implementation</h3>'));
     expect(page.indexOf('<h3>Implementation</h3>')).toBeLessThan(page.indexOf('<h3>Integration</h3>'));
     expect(page).toContain('.integration-agent { grid-column: 1; grid-row: 5; width: min(300px, calc(100% - 192px)); margin-left: 192px; }');
     expect(page).toContain('.task-planning-agent { width: min(300px, calc(100% - 36px)); margin-left: 36px; }');
-    expect(page).toContain('.parallel-agents { grid-template-columns: minmax(0, 1fr);');
-    expect(page).toContain('.test-writer-agent { width: min(600px, calc(100% - 72px)); margin-left: 72px; }');
     expect(page).toContain('.graph-scroll { overflow-x: auto;');
     expect(page).toContain('@media (max-width: 720px) {');
     expect(page).toContain('.task button { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; flex: 1; min-width: 0; overflow: hidden;');
@@ -432,10 +435,8 @@ describe('dev-flow', () => {
     expect(flowArrowStates(page, 'done')).toEqual({
       'setup-link': true,
       'planning-test-cases-link': true,
-      'planning-implementation-link': true,
-      'test-cases-writer-link': true,
-      'implementation-writer-link': true,
-      'writer-integration-link': true,
+      'test-cases-implementation-link': true,
+      'implementation-integration-link': true,
     });
   });
 
@@ -445,40 +446,32 @@ describe('dev-flow', () => {
     expect(flowArrowStates(page, 'running')).toEqual({
       'setup-link': false,
       'planning-test-cases-link': false,
-      'planning-implementation-link': false,
-      'test-cases-writer-link': false,
-      'implementation-writer-link': false,
-      'writer-integration-link': false,
+      'test-cases-implementation-link': false,
+      'implementation-integration-link': false,
     });
   });
 
-  test('C1 animates a delegated flow arrow toward its receiving step', async () => {
+  test('C1 renders the behavior-specification handoff as a regular flow arrow', async () => {
     const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
     const link = flowLinkAttributes(page, 'planning-test-cases-link');
 
-    expect(page).toContain('.flow-links > path.delegated { stroke-dasharray: 8 8; animation: delegation-flow .9s linear infinite; }');
-    expect(page).toContain('@keyframes delegation-flow { to { stroke-dashoffset: -16; } }');
-    expect(link.classes).toContain('delegated');
+    expect(link.classes).not.toContain('delegated');
     expect(link.markerEnd).toBe('url(#flow-arrow)');
-    expect(page).toContain("['planning-test-cases-link', point(nodes.planning, 'bottom'), point(nodes.testCases, 'top'), 'start']");
+    expect(page).toContain("['planning-test-cases-link', point(nodes.planning, 'bottom'), point(nodes.testCases, 'top')]");
   });
 
-  test('C2 leaves regular flow arrows static while delegated arrows move', async () => {
+  test('C2 uses regular arrows throughout the sequential agent flow', async () => {
     const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
 
-    expect(flowLinkAttributes(page, 'planning-test-cases-link').classes).toContain('delegated');
+    expect(flowLinkAttributes(page, 'planning-test-cases-link').classes).not.toContain('delegated');
     expect(flowLinkAttributes(page, 'setup-link').classes).not.toContain('delegated');
-    expect(flowLinkAttributes(page, 'test-cases-writer-link').classes).not.toContain('delegated');
-    expect(page).toContain('.flow-links > path.delegated { stroke-dasharray: 8 8; animation: delegation-flow .9s linear infinite; }');
+    expect(flowLinkAttributes(page, 'implementation-integration-link').classes).not.toContain('delegated');
   });
 
-  test('C3 follows the arrow endpoint when a delegation runs in the reverse direction', async () => {
+  test('C3 routes sequential arrows around the agent cards', async () => {
     const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
-    const link = flowLinkAttributes(page, 'planning-test-cases-link');
 
-    expect(link.classes).toContain('delegated');
-    expect(link.markerEnd).toBe('url(#flow-arrow)');
-    expect(page).toContain('@keyframes delegation-flow { to { stroke-dashoffset: -16; } }');
+    expect(flowLinkAttributes(page, 'test-cases-implementation-link').markerEnd).toBe('url(#flow-arrow)');
     expect(page).toContain("document.getElementById(id).setAttribute('d', ['M', start.x, start.y, 'L', start.x, routeY, 'L', end.x, routeY, 'L', end.x, end.y].join(' '));");
   });
 
@@ -579,6 +572,26 @@ describe('dev-flow', () => {
     expect(removal.status).toBe(404);
     expect(await removal.json()).toEqual({ error: 'Run not found.' });
     expect((await (await fetch(url + 'runs')).json()).runs).toEqual([session1]);
+  });
+
+  test('migrates completed Test-writer snapshots to Implementation verification', async () => {
+    const legacy = {
+      ...completedSession('legacy-run'),
+      implementation: { id: 'implementation', label: 'Implement request', status: 'done', output: '', tasks: [] },
+      testWriter: {
+        id: 'test-writer', label: 'Implement and run tests', status: 'done', output: 'Legacy test output',
+        implementedCases: ['C1'], testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
+      },
+    };
+    const { workflow } = await setupRunServer([legacy]);
+    const run = workflow.list()[0];
+
+    expect(run.testWriter).toBeUndefined();
+    expect(run.implementation.verification).toMatchObject({
+      status: 'done',
+      implementedCases: ['C1'],
+      testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
+    });
   });
 
   test('downloads and runs the official installer and removes its temporary directory', async () => {
@@ -782,7 +795,7 @@ describe('dev-flow', () => {
     expect(prompts[0]).toContain('Generate one short git branch name');
     expect(prompts[0]).toContain('Request:\nAdd login');
     expect(prompts[1]).toContain('Keep the task list focused.');
-    expect(prompts[1]).toContain('Do not include tasks to create, edit, delete, or run tests');
+    expect(prompts[1]).toContain('The Implementation agent owns production changes, test changes, and test execution');
     const implementationPrompts = prompts.filter((value) => value.includes('Current task:\n'));
     expect(implementationPrompts[0]).toContain("Follow this project's conventions.");
     expect(implementationPrompts[0]).toContain('1. Inspect the existing login flow');
@@ -799,7 +812,7 @@ describe('dev-flow', () => {
     ]);
     expect(run.tasks[0].aiTokenUsage).toBe(150);
     expect(run.planning.aiTokenUsage).toBe(150);
-    expect(run.implementation.aiTokenUsage).toBe(450);
+    expect(run.implementation.aiTokenUsage).toBe(600);
     expect(run.implementation.tasks.map((task: { aiTokenUsage: number }) => task.aiTokenUsage)).toEqual([150, 150, 150]);
     expect(run.tasks[1].output).toContain('refs/remotes/origin/main');
     expect(run.tasks[2].output).toContain('git worktree add -b feature/add-login');
@@ -816,7 +829,7 @@ describe('dev-flow', () => {
     expect(sessions[1]).toMatchObject({ agent: 'dev-flow-task-planning', customAgents: [{ name: 'dev-flow-task-planning' }], availableTools: [] });
   });
 
-  test('skips test-only implementation tasks while continuing production work and test writing', async () => {
+  test('completes test-only implementation tasks and runs verification before integration', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const prompts: string[] = [];
     const workflow = createTestWorkflow({
@@ -824,7 +837,7 @@ describe('dev-flow', () => {
         planning: Promise.resolve(JSON.stringify({ tasks: ['Add greeting support', 'Update greeting tests', 'Check greeting behavior'] })),
         implementationResponses: [
           JSON.stringify({ status: 'completed', summary: 'Added greeting', commitMessage: 'feat: add greeting' }),
-          JSON.stringify({ status: 'skipped', summary: 'Test work belongs to the Test-writer', commitMessage: '' }),
+          JSON.stringify({ status: 'completed', summary: 'Updated greeting tests', commitMessage: 'feat: add greeting' }),
           JSON.stringify({ status: 'completed', summary: 'Checked greeting', commitMessage: 'feat: add greeting' }),
         ],
         onPrompt: (prompt) => prompts.push(prompt),
@@ -838,28 +851,27 @@ describe('dev-flow', () => {
     await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
 
     expect(run.recovery.status).toBe('completed');
-    expect(run.implementation.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'skipped', 'done']);
-    expect(run.implementation.tasks[1].output).toContain('Skipped: Test work belongs to the Test-writer');
-    expect(run.testWriter.status).toBe('done');
-    expect(prompts.find((prompt) => prompt.includes('Define an ordered, request-specific list'))).toContain('never include test work in an implementation task');
+    expect(run.implementation.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
+    expect(run.implementation.verification.status).toBe('done');
+    expect(prompts.find((prompt) => prompt.includes('Define an ordered, request-specific list'))).toContain('Include test work when the request calls for it');
     expect(prompts.filter((prompt) => prompt.includes('Current task:\n'))).toHaveLength(3);
     const persisted = JSON.parse(await readFile(join(worktreeDirectory, '..', 'runs', `${run.id}.json`), 'utf8'));
-    expect(persisted.run.implementation.tasks[1].status).toBe('skipped');
+    expect(persisted.run.implementation.tasks[1].status).toBe('done');
   });
 
-  test('runs test-case authoring concurrently and delays test writing until both agents finish', async () => {
+  test('waits for test cases before Implementation writes and runs tests', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     let finishImplementation!: (value: string) => void;
     let finishTestCases!: (value: string) => void;
     const implementation = new Promise<string>((resolve) => { finishImplementation = resolve; });
     const testCases = new Promise<string>((resolve) => { finishTestCases = resolve; });
     const caseSpec = { testCases: [{ id: 'C1', behavior: 'A valid request returns its result', inputs: 'Submit value X', expectedOutcome: 'The result contains X' }] };
-    const writerPrompts: string[] = [];
+    const verificationPrompts: string[] = [];
     const sessions: Array<{ agent?: string | { name: string } }> = [];
     const workflow = createTestWorkflow({
-      createClient: () => fakeClient(Promise.resolve('feature/parallel-agents'), implementation, {
+      createClient: () => fakeClient(Promise.resolve('feature/sequential-agents'), implementation, {
         onSession: (config) => sessions.push(config),
-        onPrompt: (prompt) => { if (prompt.includes('Complete test-case specification:')) writerPrompts.push(prompt); },
+        onPrompt: (prompt) => { if (prompt.includes('Test-case specification:\n')) verificationPrompts.push(prompt); },
         testCases,
       }),
       worktreeDirectory,
@@ -869,43 +881,39 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
 
     const run = workflow.start('Add greeting support');
-    await waitFor(() => run.testCase.status === 'running' && run.implementation.tasks?.[0]?.status === 'running');
-    expect(run.testWriter.status).toBe('pending');
+    await waitFor(() => run.testCase.status === 'running');
+    expect(run.implementation.tasks[0].status).toBe('pending');
+    expect(run.implementation.verification.status).toBe('pending');
     expect(sessions.some((session) => (typeof session.agent === 'string' ? session.agent : session.agent?.name) === 'dev-flow-test-writer')).toBe(false);
 
     finishTestCases(JSON.stringify(caseSpec));
-    await waitFor(() => run.testCase.status === 'done');
+    await waitFor(() => run.testCase.status === 'done' && run.implementation.tasks?.[0]?.status === 'running');
     expect(run.implementation.tasks[0].status).toBe('running');
-    expect(run.testWriter.status).toBe('pending');
     expect(sessions.some((session) => (typeof session.agent === 'string' ? session.agent : session.agent?.name) === 'dev-flow-test-writer')).toBe(false);
 
     finishImplementation(JSON.stringify({ status: 'completed', summary: 'Implemented', commitMessage: 'feat: add greeting' }));
-    await waitFor(() => run.testWriter.status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+    await waitFor(() => run.implementation.verification.status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
     expect(run.testCase.specification).toEqual(caseSpec);
-    expect(writerPrompts).toHaveLength(1);
-    expect(writerPrompts[0]).toContain(JSON.stringify(caseSpec, null, 2));
-    expect(sessions.some((session) => (typeof session.agent === 'string' ? session.agent : session.agent?.name) === 'dev-flow-test-writer')).toBe(true);
+    expect(verificationPrompts).toHaveLength(1);
+    expect(verificationPrompts[0]).toContain(JSON.stringify(caseSpec, null, 2));
+    expect(sessions.some((session) => (typeof session.agent === 'string' ? session.agent : session.agent?.name) === 'dev-flow-implementation')).toBe(true);
     await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
-    expect(run.testWriter.status).toBe('done');
-    expect(run.testWriter.implementedCases).toEqual(['C1']);
-    expect(run.testWriter.testResults).toMatchObject({ commands: ['bun test'], passed: 1, failed: 0 });
+    expect(run.implementation.verification.status).toBe('done');
+    expect(run.implementation.verification.implementedCases).toEqual(['C1']);
+    expect(run.implementation.verification.testResults).toMatchObject({ commands: ['bun test'], passed: 1, failed: 0 });
   });
 
-  test('C1 uses exactly the supplied cases as the Test-writer task list', async () => {
+  test('C1 gives Implementation the exact ordered behavior cases', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const caseSpec = { testCases: [
       { id: 'C1', behavior: 'Save a draft', inputs: 'Save a draft', expectedOutcome: 'The draft is saved' },
       { id: 'C2', behavior: 'Submit a form', inputs: 'Submit a form', expectedOutcome: 'The form is submitted' },
     ] };
-    const writerPrompt: string[] = [];
+    const verificationPrompt: string[] = [];
     const workflow = createTestWorkflow({
       createClient: () => fakeClient(Promise.resolve('feature/exact-writer-cases'), undefined, {
-        onPrompt: (prompt) => { if (prompt.includes('Complete test-case specification:')) writerPrompt.push(prompt); },
+        onPrompt: (prompt) => { if (prompt.includes('Test-case specification:\n')) verificationPrompt.push(prompt); },
         testCases: Promise.resolve(JSON.stringify(caseSpec)),
-        testWriter: Promise.resolve(JSON.stringify({
-          status: 'completed', summary: 'Implemented the supplied cases', implementedCases: ['C1', 'C2'], failedCases: [],
-          testResults: { commands: ['bun test'], passed: 2, failed: 0, output: '2 pass' },
-        })),
       }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
@@ -914,15 +922,15 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
 
     const run = workflow.start('Create form tests');
-    await waitFor(() => run.integration[5].status === 'done' || run.testWriter.status === 'failed');
+    await waitFor(() => run.integration[5].status === 'done' || run.implementation.verification.status === 'failed');
 
-    expect(writerPrompt).toHaveLength(1);
-    expect(writerPrompt[0]).toContain(JSON.stringify(caseSpec, null, 2));
-    expect(run.testWriter.status).toBe('done');
-    expect(run.testWriter.implementedCases).toEqual(['C1', 'C2']);
+    expect(verificationPrompt).toHaveLength(1);
+    expect(verificationPrompt[0]).toContain(JSON.stringify(caseSpec, null, 2));
+    expect(run.implementation.verification.status).toBe('done');
+    expect(run.implementation.verification.implementedCases).toEqual(['C1', 'C2']);
   });
 
-  test('C2 replaces previously requested tasks with the latest author-provided cases', async () => {
+  test('C2 gives Implementation the latest author-provided cases', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const previousCases = [
       { id: 'C1', behavior: 'Save a draft', inputs: 'Save a draft', expectedOutcome: 'The draft is saved' },
@@ -932,15 +940,11 @@ describe('dev-flow', () => {
       { id: 'C3', behavior: 'Cancel an order', inputs: 'Cancel an order', expectedOutcome: 'The order is cancelled' },
       { id: 'C4', behavior: 'View order status', inputs: 'View order status', expectedOutcome: 'The status is shown' },
     ];
-    const writerPrompt: string[] = [];
+    const verificationPrompt: string[] = [];
     const workflow = createTestWorkflow({
       createClient: () => fakeClient(Promise.resolve('feature/replaced-writer-cases'), undefined, {
-        onPrompt: (prompt) => { if (prompt.includes('Complete test-case specification:')) writerPrompt.push(prompt); },
+        onPrompt: (prompt) => { if (prompt.includes('Test-case specification:\n')) verificationPrompt.push(prompt); },
         testCases: Promise.resolve(JSON.stringify({ testCases: latestCases })),
-        testWriter: Promise.resolve(JSON.stringify({
-          status: 'completed', summary: 'Implemented the latest cases', implementedCases: ['C3', 'C4'], failedCases: [],
-          testResults: { commands: ['bun test'], passed: 2, failed: 0, output: '2 pass' },
-        })),
       }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
@@ -949,24 +953,20 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
 
     const run = workflow.start('Replace the form tests with order tests');
-    await waitFor(() => run.integration[5].status === 'done' || run.testWriter.status === 'failed');
+    await waitFor(() => run.integration[5].status === 'done' || run.implementation.verification.status === 'failed');
 
-    expect(writerPrompt).toHaveLength(1);
-    expect(writerPrompt[0]).toContain(JSON.stringify({ testCases: latestCases }, null, 2));
-    for (const previousCase of previousCases) expect(writerPrompt[0]).not.toContain(previousCase.behavior);
-    expect(run.testWriter.status).toBe('done');
-    expect(run.testWriter.implementedCases).toEqual(['C3', 'C4']);
+    expect(verificationPrompt).toHaveLength(1);
+    expect(verificationPrompt[0]).toContain(JSON.stringify({ testCases: latestCases }, null, 2));
+    for (const previousCase of previousCases) expect(verificationPrompt[0]).not.toContain(previousCase.behavior);
+    expect(run.implementation.verification.status).toBe('done');
+    expect(run.implementation.verification.implementedCases).toEqual(['C3', 'C4']);
   });
 
-  test('C3 keeps the Test-writer task list empty when the author provides no cases', async () => {
+  test('C3 still runs existing tests when the author provides no cases', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const workflow = createTestWorkflow({
       createClient: () => fakeClient(Promise.resolve('feature/empty-writer-cases'), undefined, {
         testCases: Promise.resolve('{"testCases":[]}'),
-        testWriter: Promise.resolve(JSON.stringify({
-          status: 'completed', summary: 'No test tasks were supplied', implementedCases: [], failedCases: [],
-          testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
-        })),
       }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
@@ -975,23 +975,20 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
 
     const run = workflow.start('No test cases');
-    await waitFor(() => run.testWriter.status === 'done' || run.testCase.status === 'failed');
+    await waitFor(() => run.implementation.verification.status === 'done' || run.testCase.status === 'failed');
 
     expect(run.testCase.specification).toEqual({ testCases: [] });
-    expect(run.testWriter.status).toBe('done');
-    expect(run.testWriter.implementedCases).toEqual([]);
+    expect(run.implementation.verification.status).toBe('done');
+    expect(run.implementation.verification.implementedCases).toEqual([]);
+    expect(run.implementation.verification.testResults.commands).toEqual(['bun test']);
   });
 
-  test('C1 adds an authored test case as an identifiable Test-writer task', async () => {
+  test('C1 records the authored behavior case as implemented by Implementation', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const testCase = { id: 'C1', behavior: 'Save a draft', inputs: 'Save a draft', expectedOutcome: 'The draft is saved' };
     const workflow = createTestWorkflow({
       createClient: () => fakeClient(Promise.resolve('feature/writer-case-task'), undefined, {
         testCases: Promise.resolve(JSON.stringify({ testCases: [testCase] })),
-        testWriter: Promise.resolve(JSON.stringify({
-          status: 'completed', summary: 'Implemented C1', implementedCases: ['C1'], failedCases: [],
-          testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
-        })),
       }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
@@ -1000,17 +997,12 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
 
     const run = workflow.start('Create draft tests');
-    await waitFor(() => run.integration[5].status === 'done' || run.testWriter.status === 'failed');
+    await waitFor(() => run.integration[5].status === 'done' || run.implementation.verification.status === 'failed');
 
-    expect(run.testWriter.tasks).toHaveLength(1);
-    expect(run.testWriter.tasks[0]).toMatchObject({
-      caseId: testCase.id,
-      label: 'Implement test for C1: Save a draft',
-      output: JSON.stringify(testCase, null, 2),
-    });
+    expect(run.implementation.verification.implementedCases).toEqual([testCase.id]);
   });
 
-  test('C2 adds a separate identifiable Test-writer task for each authored case', async () => {
+  test('C2 reports all authored cases in their original order', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const testCases = [
       { id: 'C1', behavior: 'Save a draft', inputs: 'Save a draft', expectedOutcome: 'The draft is saved' },
@@ -1019,10 +1011,6 @@ describe('dev-flow', () => {
     const workflow = createTestWorkflow({
       createClient: () => fakeClient(Promise.resolve('feature/writer-case-tasks'), undefined, {
         testCases: Promise.resolve(JSON.stringify({ testCases })),
-        testWriter: Promise.resolve(JSON.stringify({
-          status: 'completed', summary: 'Implemented C1 and C2', implementedCases: ['C1', 'C2'], failedCases: [],
-          testResults: { commands: ['bun test'], passed: 2, failed: 0, output: '2 pass' },
-        })),
       }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
@@ -1031,14 +1019,9 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
 
     const run = workflow.start('Create form tests');
-    await waitFor(() => run.integration[5].status === 'done' || run.testWriter.status === 'failed');
+    await waitFor(() => run.integration[5].status === 'done' || run.implementation.verification.status === 'failed');
 
-    expect(run.testWriter.tasks).toHaveLength(2);
-    expect(run.testWriter.tasks.map((task: { caseId: string; label: string }) => ({ caseId: task.caseId, label: task.label })))
-      .toEqual([
-        { caseId: 'C1', label: 'Implement test for C1: Save a draft' },
-        { caseId: 'C2', label: 'Implement test for C2: Submit a form' },
-      ]);
+    expect(run.implementation.verification.implementedCases).toEqual(['C1', 'C2']);
   });
 
   test('C3 excludes a case authored by someone other than the Test-case Author', async () => {
@@ -1050,10 +1033,6 @@ describe('dev-flow', () => {
     const workflow = createTestWorkflow({
       createClient: () => fakeClient(Promise.resolve('feature/author-filtered-writer-tasks'), undefined, {
         testCases: Promise.resolve(JSON.stringify({ testCases })),
-        testWriter: Promise.resolve(JSON.stringify({
-          status: 'completed', summary: 'Implemented the Test-case Author case', implementedCases: ['C1'], failedCases: [],
-          testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
-        })),
       }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
@@ -1064,25 +1043,23 @@ describe('dev-flow', () => {
     const run = workflow.start('Create draft tests from the Test-case Author');
     await waitFor(() => run.testCase.status === 'failed' || run.integration[5].status === 'done');
 
-    expect(run.testWriter.tasks.map((task: { caseId: string }) => task.caseId)).toEqual(['C1']);
+    expect(run.implementation.verification.implementedCases).toEqual(['C1']);
   });
 
-  test('delegates failing-test production fixes to Implementation and reruns tests with Test-writer', async () => {
+  test('keeps test failures in Implementation and blocks integration with failure evidence', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const failureOutput = 'FAIL C1: expected value X, received value Y';
     const failing = JSON.stringify({
-      status: 'blocked', summary: 'C1 failed', implementedCases: ['C1'], failedCases: ['C1'],
-      testResults: { commands: ['bun test'], passed: 0, failed: 1, output: failureOutput },
-    });
-    const passing = JSON.stringify({
-      status: 'completed', summary: 'C1 passes after production fix', implementedCases: ['C1'], failedCases: [],
-      testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
+      status: 'blocked', summary: 'C1 remains failing', commitMessage: 'feat: add greeting',
+      implementedCases: ['C1'], testResults: { commands: ['bun test'], passed: 0, failed: 1, output: failureOutput },
     });
     const prompts: string[] = [];
+    const sessions: Array<{ agent?: string | { name: string } }> = [];
     const workflow = createTestWorkflow({
       createClient: () => fakeClient(Promise.resolve('feature/test-fix'), undefined, {
         onPrompt: (prompt) => prompts.push(prompt),
-        testWriterResponses: [failing, passing],
+        onSession: (config) => sessions.push(config),
+        verificationResponses: [failing],
       }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
@@ -1091,44 +1068,13 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
 
     const run = workflow.start('Add greeting support');
-    await waitFor(() => run.integration[5].status === 'done' || run.testWriter.status === 'failed');
-
-    const fixPrompt = prompts.find((prompt) => prompt.includes('Failing test output (preserve this evidence):'));
-    expect(fixPrompt).toContain('C1');
-    expect(fixPrompt).toContain('Submit a valid request with value X');
-    expect(fixPrompt).toContain(failureOutput);
-    expect(fixPrompt).toContain('do not run tests');
-    const rerunPrompt = prompts.find((prompt) => prompt.includes('Rerun the same relevant tests'));
-    expect(rerunPrompt).toContain(failureOutput);
-    expect(run.testWriter.fixHandoffAttempted).toBe(true);
-    expect(run.testWriter.productionFixCompleted).toBe(true);
-    expect(run.testWriter.status).toBe('done');
-    expect(run.testWriter.testResults).toMatchObject({ passed: 1, failed: 0, output: '1 pass' });
-    expect(run.testWriter.output).toContain(failureOutput);
-    expect(run.implementation.status).toBe('done');
-  });
-
-  test('reports unresolved Test-writer failures without completing the workflow', async () => {
-    const { directory, worktreeDirectory } = await setupRepository();
-    const failing = (output: string) => JSON.stringify({
-      status: 'blocked', summary: 'C1 remains failing', implementedCases: ['C1'], failedCases: ['C1'],
-      testResults: { commands: ['bun test'], passed: 0, failed: 1, output },
-    });
-    const workflow = createTestWorkflow({
-      createClient: () => fakeClient(Promise.resolve('feature/unresolved-test-fix'), undefined, {
-        testWriterResponses: [failing('initial C1 failure'), failing('C1 still fails after the fix')],
-      }),
-      worktreeDirectory,
-      getWorkingDirectory: async () => directory,
-      onError: (error: Error) => { throw error; },
-    });
-    cleanup.push(() => workflow.close());
-
-    const run = workflow.start('Add greeting support');
-    await waitFor(() => run.testWriter.status === 'failed');
+    await waitFor(() => run.implementation.verification.status === 'failed');
     expect(run.recovery.status).toBe('failed');
-    expect(run.testWriter.testResults).toMatchObject({ failed: 1, output: 'C1 still fails after the fix' });
-    expect(run.testWriter.output).toContain('C1 still fails after the fix');
+    expect(run.implementation.verification.testResults).toMatchObject({ failed: 1, output: failureOutput });
+    expect(run.implementation.verification.output).toContain(failureOutput);
+    expect(prompts.find((prompt) => prompt.includes('Complete the test work'))).toContain('fix the production behavior or test and rerun');
+    expect(sessions.map((session) => typeof session.agent === 'string' ? session.agent : session.agent?.name))
+      .not.toContain('dev-flow-test-writer');
     expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
   });
 

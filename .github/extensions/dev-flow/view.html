@@ -75,13 +75,10 @@
     .flow-links { position: absolute; z-index: 0; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
     .flow-links > path { fill: none; stroke: #7a94ba; stroke-width: 2; }
     .flow-links > path.done { stroke: #75e9a6; marker-end: url(#flow-arrow-done); }
-    .flow-links > path.delegated { stroke-dasharray: 8 8; animation: delegation-flow .9s linear infinite; }
-    @keyframes delegation-flow { to { stroke-dashoffset: -16; } }
     .repository-agent { grid-column: 1; grid-row: 1; width: min(300px, 100%); }
     .task-planning-agent { grid-column: 1; grid-row: 2; width: min(300px, calc(100% - 48px)); margin-left: 48px; }
-    .parallel-agents { grid-column: 1; grid-row: 3; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; width: min(900px, calc(100% - 96px)); margin-left: 96px; }
-    .test-case-agent, .implementation-agent { width: 100%; }
-    .test-writer-agent { grid-column: 1; grid-row: 4; width: min(600px, calc(100% - 144px)); margin-left: 144px; }
+    .test-case-agent { grid-column: 1; grid-row: 3; width: min(300px, calc(100% - 96px)); margin-left: 96px; }
+    .implementation-agent { grid-column: 1; grid-row: 4; width: min(300px, calc(100% - 144px)); margin-left: 144px; }
     .integration-agent { grid-column: 1; grid-row: 5; width: min(300px, calc(100% - 192px)); margin-left: 192px; }
     .agent { position: relative; z-index: 1; padding: 16px; border: 1px solid #263449; border-radius: 8px; background: #121a26; }
     .agent-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
@@ -111,7 +108,7 @@
     .cost-row strong { color: #b8c8df; font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
     .spinner { width: 14px; height: 14px; flex-shrink: 0; border: 2px solid #547566; border-top-color: #75e9a6; border-radius: 50%; animation: spin .8s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
-    @media (prefers-reduced-motion: reduce) { .spinner, .flow-links > path.delegated { animation: none; } }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
     .task.running { color: #75e9a6; }
     .task.waiting { color: #ffe2a3; }
     .task.waiting::after { content: 'Answer questions'; font-size: 10px; }
@@ -137,8 +134,8 @@
       .connection { margin-top: 18px; }
       .flow { row-gap: 32px; padding: 24px 16px; }
       .task-planning-agent { width: min(300px, calc(100% - 36px)); margin-left: 36px; }
-      .parallel-agents { grid-template-columns: minmax(0, 1fr); gap: 16px; width: calc(100% - 36px); margin-left: 36px; }
-      .test-writer-agent { width: min(600px, calc(100% - 72px)); margin-left: 72px; }
+      .test-case-agent { width: min(300px, calc(100% - 36px)); margin-left: 36px; }
+      .implementation-agent { width: min(300px, calc(100% - 72px)); margin-left: 72px; }
       .integration-agent { width: min(300px, calc(100% - 108px)); margin-left: 108px; }
     }
   </style>
@@ -147,7 +144,7 @@
   <div class="layout">
     <aside class="sidebar" aria-label="Dev Flow sessions">
       <div class="sidebar-heading"><span class="eyebrow">SESSIONS</span><span id="session-count" class="count">0</span></div>
-      <p class="hint sidebar-hint">Pick an active session to view its flow.</p>
+      <p class="hint sidebar-hint">Pick a session to view its flow. Close live sessions from their own Copilot CLI; X removes completed flow records.</p>
       <ul id="sessions" class="sidebar-list" aria-label="Active sessions"></ul>
       <p id="error" role="alert" hidden></p>
       <div class="sidebar-update">
@@ -159,7 +156,7 @@
       <header>
         <div class="eyebrow">COPILOT DEV FLOW</div>
         <div class="heading"><h1>Development flow</h1><span id="connection" class="connection">Connecting</span></div>
-        <p class="subtitle">Follow repository setup, task planning, test-case definition, implementation, test writing, and integration as work progresses.</p>
+        <p class="subtitle">Follow repository setup, task planning, test-case definition, implementation, and integration as work progresses.</p>
         <div class="context"><span id="selection">Select a session.</span></div>
         <p class="hint">Project instructions are Markdown files in <code>.github/agent-instructions/</code>; commit changes before starting a flow.</p>
       </header>
@@ -180,7 +177,7 @@
       </section>
       <div class="section-heading"><h2>Agent flow</h2><p class="hint">Select a task to view its output</p></div>
       <div class="graph-scroll" tabindex="0" aria-label="Scrollable agent flow diagram">
-        <div class="flow" aria-label="Repository Setup, Task Planning, Test-case Author and Implementation in parallel, Test-writer, Integration">
+        <div class="flow" aria-label="Repository Setup, Task Planning, Test-case Author, Implementation, Integration">
           <svg class="flow-links" aria-hidden="true">
             <defs>
               <marker id="flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
@@ -190,7 +187,7 @@
                 <path d="M 0 0 L 10 5 L 0 10 z" fill="#75e9a6"></path>
               </marker>
             </defs>
-            <path id="setup-link" marker-end="url(#flow-arrow)"></path><path id="planning-test-cases-link" class="delegated" marker-end="url(#flow-arrow)"></path><path id="planning-implementation-link" class="delegated" marker-end="url(#flow-arrow)"></path><path id="test-cases-writer-link" marker-end="url(#flow-arrow)"></path><path id="implementation-writer-link" marker-end="url(#flow-arrow)"></path><path id="writer-integration-link" marker-end="url(#flow-arrow)"></path>
+            <path id="setup-link" marker-end="url(#flow-arrow)"></path><path id="planning-test-cases-link" marker-end="url(#flow-arrow)"></path><path id="test-cases-implementation-link" marker-end="url(#flow-arrow)"></path><path id="implementation-integration-link" marker-end="url(#flow-arrow)"></path>
           </svg>
           <div class="agent repository-agent">
             <div class="agent-header">
@@ -218,21 +215,20 @@
               <div class="cost-row"><span>Total AI token usage</span><strong id="planning-cost-tokens">0 tokens</strong></div>
             </section>
           </div>
-          <div class="parallel-agents">
-            <div class="agent test-case-agent">
-              <div class="agent-header">
-                <div><span class="agent-number">03</span><h3>Test-case Author</h3><p class="agent-label">test-case author agent</p></div>
-                <span id="test-case-status" class="status">Pending</span>
-              </div>
-              <p class="tasks-label">Tasks</p>
-              <div id="test-case-tasks" class="agent-tasks"></div>
-              <section class="agent-cost" aria-label="Cost">
-                <p class="cost-label">Cost</p>
-                <div class="cost-row"><span>Total elapsed time</span><strong id="test-case-cost-time">--:--</strong></div>
-                <div class="cost-row"><span>Total AI token usage</span><strong id="test-case-cost-tokens">0 tokens</strong></div>
-              </section>
+          <div class="agent test-case-agent">
+            <div class="agent-header">
+              <div><span class="agent-number">03</span><h3>Test-case Author</h3><p class="agent-label">test-case author agent</p></div>
+              <span id="test-case-status" class="status">Pending</span>
             </div>
-            <div class="agent implementation-agent">
+            <p class="tasks-label">Tasks</p>
+            <div id="test-case-tasks" class="agent-tasks"></div>
+            <section class="agent-cost" aria-label="Cost">
+              <p class="cost-label">Cost</p>
+              <div class="cost-row"><span>Total elapsed time</span><strong id="test-case-cost-time">--:--</strong></div>
+              <div class="cost-row"><span>Total AI token usage</span><strong id="test-case-cost-tokens">0 tokens</strong></div>
+            </section>
+          </div>
+          <div class="agent implementation-agent">
               <div class="agent-header">
                 <div><span class="agent-number">04</span><h3>Implementation</h3><p class="agent-label">implementation agent</p></div>
                 <div class="agent-header-actions"><span id="implementation-status" class="status">Pending</span><button type="button" class="instruction-edit" data-instruction-step="implementation" aria-label="Edit Implementation instructions" title="Open .github/agent-instructions/dev-flow-implementation.md">Edit .md</button></div>
@@ -244,24 +240,10 @@
                 <div class="cost-row"><span>Total elapsed time</span><strong id="implementation-cost-time">--:--</strong></div>
                 <div class="cost-row"><span>Total AI token usage</span><strong id="implementation-cost-tokens">0 tokens</strong></div>
               </section>
-            </div>
-          </div>
-          <div class="agent test-writer-agent">
-            <div class="agent-header">
-              <div><span class="agent-number">05</span><h3>Test-writer</h3><p class="agent-label">test-writer agent</p></div>
-              <span id="test-writer-status" class="status">Pending</span>
-            </div>
-            <p class="tasks-label">Tasks</p>
-            <div id="test-writer-tasks" class="agent-tasks"></div>
-            <section class="agent-cost" aria-label="Cost">
-              <p class="cost-label">Cost</p>
-              <div class="cost-row"><span>Total elapsed time</span><strong id="test-writer-cost-time">--:--</strong></div>
-              <div class="cost-row"><span>Total AI token usage</span><strong id="test-writer-cost-tokens">0 tokens</strong></div>
-            </section>
           </div>
           <div class="agent integration-agent">
             <div class="agent-header">
-              <div><span class="agent-number">06</span><h3>Integration</h3><p class="agent-label">integration agent</p></div>
+              <div><span class="agent-number">05</span><h3>Integration</h3><p class="agent-label">integration agent</p></div>
               <div class="agent-header-actions"><span id="integration-status" class="status">Pending</span><button type="button" class="instruction-edit" data-instruction-step="integration" aria-label="Edit Integration instructions" title="Open .github/agent-instructions/dev-flow-integration.md">Edit .md</button></div>
             </div>
             <p class="tasks-label">Tasks</p>
@@ -289,14 +271,12 @@
     const planningTasks = document.getElementById('planning-tasks');
     const testCaseTasks = document.getElementById('test-case-tasks');
     const implementationTasks = document.getElementById('implementation-tasks');
-    const testWriterTasks = document.getElementById('test-writer-tasks');
     const integrationTasks = document.getElementById('integration-tasks');
     const stageCosts = {
       setup: { time: document.getElementById('setup-cost-time'), tokens: document.getElementById('setup-cost-tokens') },
       planning: { time: document.getElementById('planning-cost-time'), tokens: document.getElementById('planning-cost-tokens') },
       testCase: { time: document.getElementById('test-case-cost-time'), tokens: document.getElementById('test-case-cost-tokens') },
       implementation: { time: document.getElementById('implementation-cost-time'), tokens: document.getElementById('implementation-cost-tokens') },
-      testWriter: { time: document.getElementById('test-writer-cost-time'), tokens: document.getElementById('test-writer-cost-tokens') },
       integration: { time: document.getElementById('integration-cost-time'), tokens: document.getElementById('integration-cost-tokens') },
     };
     const details = document.getElementById('details');
@@ -308,15 +288,12 @@
     const planningStatus = document.getElementById('planning-status');
     const testCaseStatus = document.getElementById('test-case-status');
     const implementationStatus = document.getElementById('implementation-status');
-    const testWriterStatus = document.getElementById('test-writer-status');
     const integrationStatus = document.getElementById('integration-status');
     const repositoryAgent = document.querySelector('.repository-agent');
     const taskPlanningAgent = document.querySelector('.task-planning-agent');
     const testCaseAgent = document.querySelector('.test-case-agent');
     const implementationAgent = document.querySelector('.implementation-agent');
-    const testWriterAgent = document.querySelector('.test-writer-agent');
     const integrationAgent = document.querySelector('.integration-agent');
-    const parallelAgents = document.querySelector('.parallel-agents');
     const flow = document.querySelector('.flow');
     const flowLinks = document.querySelector('.flow-links');
     const progressLabel = document.getElementById('progress-label');
@@ -368,7 +345,7 @@
     const initialPlanning = { id: 'planning', label: 'Define tasks from prompt', status: 'pending', output: '' };
     const initialTestCase = { id: 'test-cases', label: 'Define behavior-focused test cases', status: 'pending', output: '' };
     const initialImplementation = { id: 'implementation', label: 'Implement request', status: 'pending', output: '' };
-    const initialTestWriter = { id: 'test-writer', label: 'Implement and run tests', status: 'pending', output: '' };
+    const initialImplementationVerification = { id: 'implementation-tests', label: 'Implement tests and run verification', status: 'pending', output: '' };
     const initialIntegration = [
       { id: 'commit', label: 'Commit changes', status: 'pending', output: '' },
       { id: 'merge', label: 'Merge default branch', status: 'pending', output: '' },
@@ -428,8 +405,8 @@
               const removeButton = document.createElement('button');
               removeButton.type = 'button';
               removeButton.className = 'sidebar-remove';
-              removeButton.textContent = 'Remove';
-              removeButton.setAttribute('aria-label', 'Remove completed session: ' + (run.branch || run.id));
+              removeButton.textContent = 'X';
+              removeButton.setAttribute('aria-label', 'Remove completed flow: ' + (run.branch || run.id));
               removeButton.addEventListener('click', () => removeCompletedRun(run, removeButton));
               item.append(removeButton);
             }
@@ -452,7 +429,7 @@
     async function removeCompletedRun(run, button) {
       if (run.recovery?.status !== 'completed') return;
       button.disabled = true;
-      button.textContent = 'Removing...';
+      button.textContent = '...';
       try {
         const response = await fetch('runs/' + encodeURIComponent(run.id), {
           method: 'DELETE',
@@ -481,7 +458,7 @@
         error.hidden = false;
       } finally {
         button.disabled = false;
-        button.textContent = 'Remove';
+        button.textContent = 'X';
       }
     }
     function renderQueue() {
@@ -579,7 +556,11 @@
       return stageTasks.length && stageTasks.every((task) => ['done', 'skipped'].includes(task.status)) ? 'done' : 'pending';
     }
     function isRunFinished(run) {
-      return ['done', 'failed', 'blocked'].includes(stageStatus([...run.tasks, run.planning, run.testCase, run.implementation, run.testWriter, ...run.integration]));
+      return ['done', 'failed', 'blocked'].includes(stageStatus([
+        ...run.tasks, run.planning, run.testCase, run.implementation,
+        ...(run.implementation.tasks ?? []), ...(run.implementation.verification ? [run.implementation.verification] : []),
+        ...run.integration,
+      ]));
     }
     function sidebarStatus(status) {
       if (status === 'running') return { label: 'Running', className: 'running' };
@@ -611,7 +592,6 @@
         planning: taskPlanningAgent,
         testCases: testCaseAgent,
         implementation: implementationAgent,
-        testWriter: testWriterAgent,
         integration: integrationAgent,
       };
       const point = (node, side) => {
@@ -622,20 +602,18 @@
         };
       };
       const links = [
-        ['setup-link', point(nodes.setup, 'bottom'), point(nodes.planning, 'top'), undefined],
-        ['planning-test-cases-link', point(nodes.planning, 'bottom'), point(nodes.testCases, 'top'), 'start'],
-        ['planning-implementation-link', point(nodes.planning, 'bottom'), point(nodes.implementation, 'top'), 'start'],
-        ['test-cases-writer-link', point(nodes.testCases, 'bottom'), point(nodes.testWriter, 'top'), 'end'],
-        ['implementation-writer-link', point(nodes.implementation, 'bottom'), point(nodes.testWriter, 'top'), 'end'],
-        ['writer-integration-link', point(nodes.testWriter, 'bottom'), point(nodes.integration, 'top'), 'start'],
+        ['setup-link', point(nodes.setup, 'bottom'), point(nodes.planning, 'top')],
+        ['planning-test-cases-link', point(nodes.planning, 'bottom'), point(nodes.testCases, 'top')],
+        ['test-cases-implementation-link', point(nodes.testCases, 'bottom'), point(nodes.implementation, 'top')],
+        ['implementation-integration-link', point(nodes.implementation, 'bottom'), point(nodes.integration, 'top')],
       ];
-      for (const [id, start, end, route] of links) {
-        const routeY = route === 'end' ? end.y - 12 : start.y + 12;
+      for (const [id, start, end] of links) {
+        const routeY = start.y + 12;
         document.getElementById(id).setAttribute('d', ['M', start.x, start.y, 'L', start.x, routeY, 'L', end.x, routeY, 'L', end.x, end.y].join(' '));
       }
     }
     const flowResizeObserver = new ResizeObserver(() => requestAnimationFrame(drawFlowLinks));
-    for (const node of [flow, repositoryAgent, taskPlanningAgent, parallelAgents, testCaseAgent, implementationAgent, testWriterAgent, integrationAgent]) flowResizeObserver.observe(node);
+    for (const node of [flow, repositoryAgent, taskPlanningAgent, testCaseAgent, implementationAgent, integrationAgent]) flowResizeObserver.observe(node);
     function renderTasks(container, stageTasks) {
       const key = JSON.stringify(stageTasks.map(({ id, status }) => [id, status, selectedTask === id]));
       if (container.dataset.status !== key) {
@@ -695,11 +673,12 @@
       const planningTask = run?.planning || initialPlanning;
       const testCaseTask = run?.testCase || initialTestCase;
       const implementationTask = run?.implementation || initialImplementation;
-      const implementationStageTasks = run?.implementation?.tasks?.length ? run.implementation.tasks : [implementationTask];
-      const testWriterTask = run?.testWriter || initialTestWriter;
-      const testWriterStageTasks = run?.testWriter?.tasks?.length ? run.testWriter.tasks : [testWriterTask];
+      const implementationVerification = run?.implementation?.verification || initialImplementationVerification;
+      const implementationStageTasks = run?.implementation?.tasks?.length
+        ? [...run.implementation.tasks, implementationVerification]
+        : [implementationTask, implementationVerification];
       const integration = run?.integration || initialIntegration;
-      const currentTasks = [...setupTasks, planningTask, testCaseTask, ...implementationStageTasks, ...testWriterStageTasks, ...integration];
+      const currentTasks = [...setupTasks, planningTask, testCaseTask, ...implementationStageTasks, ...integration];
       const completed = currentTasks.filter((task) => ['done', 'skipped'].includes(task.status)).length;
       const failed = currentTasks.find((task) => task.status === 'failed');
       const running = currentTasks.find((task) => task.status === 'running');
@@ -708,13 +687,11 @@
       const planStatus = stageStatus([planningTask]);
       const testCaseState = stageStatus([testCaseTask]);
       const implStatus = stageStatus([implementationTask]);
-      const testWriterState = stageStatus(testWriterStageTasks);
       const integrationState = stageStatus(integration);
       repositoryAgent.classList.toggle('collapsed', setupStatus === 'pending');
       taskPlanningAgent.classList.toggle('collapsed', planStatus === 'pending');
       testCaseAgent.classList.toggle('collapsed', testCaseState === 'pending');
       implementationAgent.classList.toggle('collapsed', implStatus === 'pending');
-      testWriterAgent.classList.toggle('collapsed', testWriterState === 'pending');
       integrationAgent.classList.toggle('collapsed', integrationState === 'pending');
       agentStatus.className = `status ${setupStatus}`;
       agentStatus.textContent = setupStatus === 'done' ? 'Complete' : setupStatus;
@@ -724,17 +701,13 @@
       testCaseStatus.textContent = testCaseState === 'done' ? 'Complete' : testCaseState;
       implementationStatus.className = `status ${implStatus}`;
       implementationStatus.textContent = implStatus === 'done' ? 'Complete' : implStatus;
-      testWriterStatus.className = `status ${testWriterState}`;
-      testWriterStatus.textContent = testWriterState === 'done' ? 'Complete' : testWriterState;
       integrationStatus.className = `status ${integrationState}`;
       integrationStatus.textContent = integrationState === 'done' ? 'Complete' : integrationState;
       const completedLinks = {
         'setup-link': setupStatus === 'done',
         'planning-test-cases-link': planStatus === 'done',
-        'planning-implementation-link': planStatus === 'done',
-        'test-cases-writer-link': testCaseState === 'done',
-        'implementation-writer-link': implStatus === 'done',
-        'writer-integration-link': testWriterState === 'done',
+        'test-cases-implementation-link': testCaseState === 'done',
+        'implementation-integration-link': implStatus === 'done',
       };
       for (const [id, done] of Object.entries(completedLinks)) {
         document.getElementById(id).classList.toggle('done', done);
@@ -758,13 +731,11 @@
       renderTasks(planningTasks, [planningTask]);
       renderTasks(testCaseTasks, [testCaseTask]);
       renderTasks(implementationTasks, implementationStageTasks);
-      renderTasks(testWriterTasks, testWriterStageTasks);
       renderTasks(integrationTasks, integration);
       renderCost(stageCosts.setup, setupTasks);
       renderCost(stageCosts.planning, [planningTask]);
       renderCost(stageCosts.testCase, [testCaseTask]);
       renderCost(stageCosts.implementation, [implementationTask]);
-      renderCost(stageCosts.testWriter, [testWriterTask]);
       renderCost(stageCosts.integration, integration);
       drawFlowLinks();
       const task = currentTasks.find((entry) => entry.id === selectedTask);

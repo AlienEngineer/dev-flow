@@ -39,13 +39,23 @@ export async function registerSession(directory, sessionId, onError) {
         if (typeof value.sessionId !== 'string' || typeof value.updatedAt !== 'number') {
           throw new Error(`Invalid session registry entry: ${name}`);
         }
-        return value;
+        return { value, file: join(directory, name) };
       } catch (error) {
         if (error.code === 'ENOENT') return null;
         throw error;
       }
     }));
-    return entries.filter((entry) => entry && Date.now() - entry.updatedAt < STALE_MS);
+    const now = Date.now();
+    const fresh = entries.filter((entry) => entry && now - entry.value.updatedAt < STALE_MS);
+    const stale = entries.filter((entry) => entry && now - entry.value.updatedAt >= STALE_MS);
+    await Promise.all(stale.map(async ({ file }) => {
+      try {
+        await unlink(file);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }));
+    return fresh.map(({ value }) => value);
   }
 
   return {
