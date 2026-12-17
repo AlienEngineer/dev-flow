@@ -117,10 +117,11 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
     await persistRun(run);
   }
 
-  async function git(cwd, args, task) {
-    task.output += `$ git ${args.join(' ')}\n`;
+  async function git(cwd, args, task, gitDirectory = false) {
+    const commandArgs = gitDirectory ? ['--git-dir', cwd, ...args] : args;
+    task.output += `$ git ${commandArgs.join(' ')}\n`;
     try {
-      const { stdout, stderr } = await runGit('git', args, {
+      const { stdout, stderr } = await runGit('git', commandArgs, {
         cwd,
         maxBuffer: 1024 * 1024,
         env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
@@ -129,6 +130,32 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       return stdout;
     } catch (error) {
       task.output += `${error.stdout || ''}${error.stderr || ''}`;
+      throw error;
+    }
+  }
+
+  async function isBareRepository(cwd, task) {
+    const probeArgs = ['--git-dir', cwd, 'rev-parse', '--is-bare-repository'];
+    let probeError;
+    try {
+      const result = await runGit('git', probeArgs, {
+        cwd,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      });
+      if (result.stdout.trim() === 'true') {
+        task.output += `$ git ${probeArgs.join(' ')}\n${result.stdout || ''}${result.stderr || ''}`;
+        return true;
+      }
+    } catch (error) {
+      probeError = error;
+    }
+    try {
+      return (await git(cwd, ['rev-parse', '--is-bare-repository'], task)).trim() === 'true';
+    } catch (error) {
+      if (probeError) {
+        task.output += `Bare-repository probe failed: ${probeError.stderr || probeError.message}\n`;
+      }
       throw error;
     }
   }
@@ -165,6 +192,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
     let current = runTasks(run).find((task) => task.id === run.recovery.currentStepId) ?? naming;
     let activeImplementationTask;
     let root = run.sourceDirectory;
+    let sourceIsBare = run.sourceIsBare ?? false;
     let sourceHead = run.sourceHead;
     let base = run.baseBranch;
     let initialHead = run.initialHead;
@@ -177,22 +205,27 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       if (!root) {
         const cwd = await getWorkingDirectory();
         if (closed) throw new Error('Dev Flow is shutting down.');
-        root = (await git(cwd, ['rev-parse', '--show-toplevel'], naming)).trim();
+        sourceIsBare = await isBareRepository(cwd, naming);
+        root = (await git(cwd, sourceIsBare
+          ? ['rev-parse', '--absolute-git-dir']
+          : ['rev-parse', '--show-toplevel'], naming, sourceIsBare)).trim();
         if (!root) throw new Error('Git did not return a repository root.');
+        run.sourceIsBare = sourceIsBare;
         run.sourceDirectory = root;
         run.cwd = root;
         await persistRun(run);
       }
+      const sourceGit = (args, task) => git(root, args, task, sourceIsBare);
       client = createClient(worktree ?? root);
       clients.add(client);
       const instructions = await getProjectInstructions();
 
       if (naming.status !== 'done') {
         current = naming;
-        if (await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], naming)) {
+        if (!sourceIsBare && await sourceGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], naming)) {
           throw new Error('The checkout must be clean before starting Dev Flow.');
         }
-        sourceHead = (await git(root, ['rev-parse', '--verify', 'HEAD'], naming)).trim();
+        sourceHead = (await sourceGit(['rev-parse', '--verify', 'HEAD'], naming)).trim();
         if (!sourceHead) throw new Error('Git did not return a source commit.');
         run.sourceHead = sourceHead;
         await persistRun(run);
@@ -222,7 +255,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           throw new Error('Copilot returned an invalid branch name.');
         }
         naming.output += '\n';
-        await git(root, ['check-ref-format', '--branch', name], naming);
+        await sourceGit(['check-ref-format', '--branch', name], naming);
         run.branch = name;
         await completeStep(run, naming);
       }
@@ -231,17 +264,17 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       if (pull.status !== 'done') {
         current = pull;
         await startStep(run, pull);
-        if (await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], pull) ||
-            (await git(root, ['rev-parse', '--verify', 'HEAD'], pull)).trim() !== sourceHead) {
+        if ((!sourceIsBare && await sourceGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], pull)) ||
+            (await sourceGit(['rev-parse', '--verify', 'HEAD'], pull)).trim() !== sourceHead) {
           throw new Error('The original checkout changed during setup.');
         }
-        const remoteHead = await git(root, ['ls-remote', '--symref', 'origin', 'HEAD'], pull);
+        const remoteHead = await sourceGit(['ls-remote', '--symref', 'origin', 'HEAD'], pull);
         const match = remoteHead.match(/^ref:\s+refs\/heads\/([^\s]+)\s+HEAD$/m);
         if (!match) throw new Error('Could not determine the origin default branch.');
         base = match[1];
-        await git(root, ['check-ref-format', '--branch', base], pull);
-        await git(root, ['fetch', '--no-tags', 'origin', `refs/heads/${base}:refs/remotes/origin/${base}`], pull);
-        initialHead = (await git(root, ['rev-parse', '--verify', `refs/remotes/origin/${base}`], pull)).trim();
+        await sourceGit(['check-ref-format', '--branch', base], pull);
+        await sourceGit(['fetch', '--no-tags', 'origin', `refs/heads/${base}:refs/remotes/origin/${base}`], pull);
+        initialHead = (await sourceGit(['rev-parse', '--verify', `refs/remotes/origin/${base}`], pull)).trim();
         if (!initialHead) throw new Error('Could not resolve the origin default branch after fetching.');
         run.baseBranch = base;
         run.initialHead = initialHead;
@@ -255,8 +288,8 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       if (branch.status !== 'done') {
         current = branch;
         await startStep(run, branch);
-        if (await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], branch) ||
-            (await git(root, ['rev-parse', '--verify', 'HEAD'], branch)).trim() !== sourceHead) {
+        if ((!sourceIsBare && await sourceGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], branch)) ||
+            (await sourceGit(['rev-parse', '--verify', 'HEAD'], branch)).trim() !== sourceHead) {
           throw new Error('The original checkout changed during setup.');
         }
         await mkdir(worktreeDirectory, { recursive: true, mode: 0o700 });
@@ -276,20 +309,20 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             throw new Error('The existing worktree does not match the recorded setup checkpoint.');
           }
         } else {
-          const existingBranch = (await git(root, ['branch', '--list', '--format=%(refname:short)', run.branch], branch)).trim();
+          const existingBranch = (await sourceGit(['branch', '--list', '--format=%(refname:short)', run.branch], branch)).trim();
           if (existingBranch && existingBranch !== run.branch) {
             throw new Error(`A different branch matched the requested name ${run.branch}.`);
           }
           const sourceBranch = existingBranch
-            ? (await git(root, ['branch', '--show-current'], branch)).trim()
+            ? (await sourceGit(['branch', '--show-current'], branch)).trim()
             : '';
           if (sourceBranch === run.branch) {
             throw new Error(`The branch ${run.branch} already exists in the source checkout.`);
           }
-          if (existingBranch && (await git(root, ['rev-parse', '--verify', `refs/heads/${run.branch}`], branch)).trim() !== initialHead) {
+          if (existingBranch && (await sourceGit(['rev-parse', '--verify', `refs/heads/${run.branch}`], branch)).trim() !== initialHead) {
             throw new Error('The existing branch does not match the recorded setup checkpoint.');
           }
-          await git(root, existingBranch
+          await sourceGit(existingBranch
             ? ['worktree', 'add', worktree, run.branch]
             : ['worktree', 'add', '-b', run.branch, worktree, initialHead], branch);
           const actualBranch = (await git(worktree, ['branch', '--show-current'], branch)).trim();
@@ -356,7 +389,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       const needsTestCases = run.testCase.status !== 'done';
       const needsImplementation = run.implementation.tasks.some((task) => !['done', 'skipped'].includes(task.status)) ||
         run.implementation.verification.status !== 'done';
-      const needsIntegration = run.integration.some((task) => task.status !== 'done');
+      const needsIntegration = run.integration.some((task) => !['done', 'skipped'].includes(task.status));
       let implementationSession;
       const streamedMessages = new Set();
       const observedMessages = new Set();
@@ -546,6 +579,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           run,
           git,
           gh,
+          sourceIsBare,
           initialHead,
           sourceDirectory: root,
           commitMessage: run.commitMessage,
@@ -555,7 +589,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             current = task;
             await startStep(run, task);
           },
-          onStepComplete: (task) => completeStep(run, task),
+          onStepComplete: (task, status) => completeStep(run, task, status),
           onStepFailure: async (task) => {
             run.recovery.status = closed ? 'stopped' : 'failed';
             run.recovery.currentStepId = task.id;

@@ -1,10 +1,10 @@
 const trailer = 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>';
 const paths = (output) => output.split('\0').filter(Boolean);
 
-export async function integrate({ run, git, gh, initialHead, sourceDirectory, commitMessage, resolveConflicts, now, isClosed, onStepStart = async () => {}, onStepComplete = async () => {}, onStepFailure = async () => {} }) {
+export async function integrate({ run, git, gh, initialHead, sourceDirectory, sourceIsBare = false, commitMessage, resolveConflicts, now, isClosed, onStepStart = async () => {}, onStepComplete = async () => {}, onStepFailure = async () => {} }) {
   const [commit, merge, push, createPr, mergePr, pullMain] = run.integration;
   let base = run.baseBranch;
-  let current = run.integration.find((task) => task.status !== 'done') ?? commit;
+  let current = run.integration.find((task) => !['done', 'skipped'].includes(task.status)) ?? commit;
   const worktree = run.cwd;
 
   async function start(task, cwd = worktree, expectedBranch = run.branch) {
@@ -98,10 +98,12 @@ export async function integrate({ run, git, gh, initialHead, sourceDirectory, co
       if (!match) throw new Error('Could not determine the origin default branch.');
       base = match[1];
       if (base === run.branch) throw new Error('The working branch is the origin default branch.');
-      const sourceBranch = (await git(sourceDirectory, ['branch', '--show-current'], merge)).trim();
-      if (sourceBranch !== base) throw new Error(`The original checkout must be on ${base} before integration.`);
-      if (await git(sourceDirectory, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], merge)) {
-        throw new Error('The original checkout is not clean; refusing to integrate.');
+      if (!sourceIsBare) {
+        const sourceBranch = (await git(sourceDirectory, ['branch', '--show-current'], merge)).trim();
+        if (sourceBranch !== base) throw new Error(`The original checkout must be on ${base} before integration.`);
+        if (await git(sourceDirectory, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], merge)) {
+          throw new Error('The original checkout is not clean; refusing to integrate.');
+        }
       }
       await git(worktree, ['fetch', '--no-tags', 'origin', `refs/heads/${base}:refs/remotes/origin/${base}`], merge);
       const mergeStart = (await git(worktree, ['rev-parse', 'HEAD'], merge)).trim();
@@ -194,17 +196,27 @@ export async function integrate({ run, git, gh, initialHead, sourceDirectory, co
       await finish(mergePr);
     }
 
-    if (pullMain.status !== 'done') {
-      await start(pullMain, sourceDirectory, base);
-      if (await git(sourceDirectory, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], pullMain)) {
-        throw new Error('The original checkout is not clean; refusing to pull the default branch.');
+    if (!['done', 'skipped'].includes(pullMain.status)) {
+      if (sourceIsBare) {
+        current = pullMain;
+        pullMain.startedAt = now();
+        pullMain.status = 'running';
+        await onStepStart(pullMain);
+        pullMain.output += 'Skipped: a bare repository has no checked-out default branch to pull.\n';
+        pullMain.finishedAt = now();
+        await onStepComplete(pullMain, 'skipped');
+      } else {
+        await start(pullMain, sourceDirectory, base);
+        if (await git(sourceDirectory, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], pullMain)) {
+          throw new Error('The original checkout is not clean; refusing to pull the default branch.');
+        }
+        await git(sourceDirectory, ['pull', '--ff-only', 'origin', base], pullMain);
+        if ((await git(sourceDirectory, ['branch', '--show-current'], pullMain)).trim() !== base ||
+            await git(sourceDirectory, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], pullMain)) {
+          throw new Error('The original checkout changed while pulling the default branch.');
+        }
+        await finish(pullMain);
       }
-      await git(sourceDirectory, ['pull', '--ff-only', 'origin', base], pullMain);
-      if ((await git(sourceDirectory, ['branch', '--show-current'], pullMain)).trim() !== base ||
-          await git(sourceDirectory, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], pullMain)) {
-        throw new Error('The original checkout changed while pulling the default branch.');
-      }
-      await finish(pullMain);
     }
   } catch (error) {
     current.finishedAt = now();

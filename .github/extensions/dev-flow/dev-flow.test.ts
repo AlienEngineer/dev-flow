@@ -57,6 +57,15 @@ async function setupRepository() {
   return { directory, remote, root, worktreeDirectory };
 }
 
+async function setupBareRepository() {
+  const repository = await setupRepository();
+  const bareDirectory = join(repository.root, 'bare-source.git');
+  await git('git', ['clone', '--bare', repository.remote, bareDirectory]);
+  await git('git', ['--git-dir', bareDirectory, 'config', 'user.name', 'Test'], { cwd: repository.root });
+  await git('git', ['--git-dir', bareDirectory, 'config', 'user.email', 'test@example.com'], { cwd: repository.root });
+  return { ...repository, bareDirectory };
+}
+
 function completedSession(id: string) {
   return {
     id,
@@ -160,7 +169,7 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
   implementationResponses?: string[];
   verificationResponses?: string[];
   testCases?: Promise<string>;
-  onSession?: (config: { agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }) => void;
+  onSession?: (config: { workingDirectory: string; agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }) => void;
 } = {}) {
   let count = 0;
   return {
@@ -213,6 +222,23 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
     },
     async stop() { return []; },
   };
+}
+
+async function runBareRepositoryWorkflow() {
+  const { bareDirectory, root, worktreeDirectory } = await setupBareRepository();
+  const sessions: Array<{ workingDirectory: string }> = [];
+  const workflow = createTestWorkflow({
+    createClient: () => fakeClient(Promise.resolve('feature/bare-workflow'), undefined, {
+      onSession: (config) => sessions.push(config),
+    }),
+    worktreeDirectory,
+    getWorkingDirectory: async () => bareDirectory,
+    onError: (error: Error) => { throw error; },
+  });
+  cleanup.push(() => workflow.close());
+  const run = workflow.start('Create a greeting from a bare repository');
+  await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
+  return { bareDirectory, root, worktreeDirectory, sessions, run };
 }
 
 describe('dev-flow', () => {
@@ -806,7 +832,7 @@ describe('dev-flow', () => {
     let time = 1000;
     const name = new Promise<string>((resolve) => { resolveName = resolve; });
     const prompts: string[] = [];
-    const sessions: Array<{ agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }> = [];
+    const sessions: Array<{ workingDirectory: string; agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }> = [];
     const workflow = createTestWorkflow({
       createClient: () => fakeClient(name, undefined, {
         onPrompt: (prompt) => prompts.push(prompt),
@@ -881,6 +907,61 @@ describe('dev-flow', () => {
     expect(run.implementation.output).toContain('File updated');
     expect(run.implementation.sessionId).toBe('fake-3');
     expect(sessions[1]).toMatchObject({ agent: 'dev-flow-task-planning', customAgents: [{ name: 'dev-flow-task-planning' }], availableTools: [] });
+    expect(sessions[0].workingDirectory).toBe(run.sourceDirectory);
+    expect(sessions.slice(1).map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
+  });
+
+  test('C1: Repository Setup creates and checks out a new branch based on main in a linked worktree', async () => {
+    const { bareDirectory, root, worktreeDirectory } = await setupBareRepository();
+    const sessions: Array<{ workingDirectory: string }> = [];
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/bare-workflow'), undefined, {
+        onSession: (config) => sessions.push(config),
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => bareDirectory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Create a greeting from a bare repository');
+    await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
+
+    expect(run.recovery.status).toBe('completed');
+    expect(run.sourceIsBare).toBe(true);
+    expect(run.sourceDirectory).toBe(sessions[0].workingDirectory);
+    expect(run.cwd).toBe(join(worktreeDirectory, run.id));
+    expect(sessions.slice(1).map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
+    expect(run.tasks[2].output).toContain('worktree add -b feature/bare-workflow');
+    expect((await git('git', ['branch', '--show-current'], { cwd: run.cwd })).stdout.trim()).toBe(run.branch);
+    expect((await git('git', ['--git-dir', bareDirectory, 'branch', '--list', run.branch], { cwd: root })).stdout).toContain(run.branch);
+    const worktrees = (await git('git', ['--git-dir', bareDirectory, 'worktree', 'list', '--porcelain'], { cwd: root })).stdout;
+    expect(worktrees).toContain(`worktree ${await realpath(run.cwd)}`);
+    expect(worktrees).toContain(`branch refs/heads/${run.branch}`);
+    expect(run.integration[5].status).toBe('skipped');
+    expect(run.baseBranch).toBe('main');
+    expect(run.branch).not.toBe('main');
+    expect((await git('git', ['rev-parse', 'HEAD^'], { cwd: run.cwd })).stdout.trim()).toBe(run.initialHead);
+    expect(run.integration[5].output).toContain('bare repository has no checked-out default branch');
+  });
+
+  test('C2: Task files and commits stay in the setup worktree, not the bare checkout', async () => {
+    const { bareDirectory, root, worktreeDirectory, sessions, run } = await runBareRepositoryWorkflow();
+    expect(run.recovery.status).toBe('completed');
+    expect(run.cwd).toBe(join(worktreeDirectory, run.id));
+    expect(sessions.slice(1).map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
+    expect((await git('git', ['branch', '--show-current'], { cwd: run.cwd })).stdout.trim()).toBe(run.branch);
+    expect(await readFile(join(run.cwd, 'hello.txt'), 'utf8')).toBe('hello\n');
+    expect((await git('git', ['show', 'HEAD:hello.txt'], { cwd: run.cwd })).stdout).toBe('hello\n');
+    expect((await git('git', ['log', '-1', '--format=%s'], { cwd: run.cwd })).stdout.trim()).toBe('feat: add greeting');
+    expect((await git('git', ['rev-parse', 'HEAD^'], { cwd: run.cwd })).stdout.trim()).toBe(run.initialHead);
+    expect((await git('git', ['--git-dir', bareDirectory, 'rev-parse', 'refs/heads/main'], { cwd: root })).stdout.trim()).toBe(run.sourceHead);
+    expect((await git('git', ['--git-dir', bareDirectory, 'ls-tree', '-r', '--name-only', 'refs/heads/main'], { cwd: root })).stdout)
+      .not.toContain('hello.txt');
+    const bareFileExists = await access(join(bareDirectory, 'hello.txt')).then(() => true, (error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    });
+    expect(bareFileExists).toBe(false);
   });
 
   test('completes test-only implementation tasks and runs verification before integration', async () => {
