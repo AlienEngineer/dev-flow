@@ -12,6 +12,13 @@ import { createRecoveryStore } from './recovery-store.mjs';
 const execFileAsync = promisify(execFile);
 const verificationAttempts = 3;
 
+function blockedStepChoice(answer) {
+  const requestsSolution = /\b(solution|solve|fix)\b/i.test(answer);
+  const requestsInterruption = /\b(interrupt|stop|cancel)\b/i.test(answer);
+  if (requestsSolution === requestsInterruption) return undefined;
+  return requestsSolution ? 'solution' : 'interrupt';
+}
+
 export const implementationVerificationResponseSchema = {
   type: 'object',
   properties: {
@@ -61,7 +68,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
 
   function markStopped(run) {
     for (const task of runTasks(run)) {
-      if (task.status !== 'running') continue;
+      if (!['running', 'waiting'].includes(task.status)) continue;
       task.status = 'stopped';
       task.finishedAt ??= now();
     }
@@ -743,7 +750,13 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         const task = runTasks(run).find((entry) => entry.id === run.recovery.currentStepId);
         const errorOutput = task?.output?.split('\nError: ').at(-1)?.trim();
         run.recovery.reason ||= errorOutput || 'The current step could not be completed.';
-        run.recovery.question ||= 'What information or action should Dev Flow use to resolve this obstacle? If it requires an external change, make that change first and describe what you did.';
+        const blockedQuestion = run.recovery.question?.trim();
+        if (blockedQuestion) {
+          run.recovery.choiceRequired = true;
+          run.recovery.question = `Should Copilot try to find a solution, or should it interrupt the flow? The blocked step asked: ${blockedQuestion}`;
+        } else {
+          run.recovery.question ||= 'What information or action should Dev Flow use to resolve this obstacle? If it requires an external change, make that change first and describe what you did.';
+        }
         run.recovery.status = 'waiting';
         const queuedItem = queue.find((item) => item.runId === run.id);
         if (queuedItem) queuedItem.status = 'waiting';
@@ -867,15 +880,35 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
     if (run.ownerSessionId !== ownerSessionId && await isSessionActive(run.ownerSessionId)) {
       throw Object.assign(new Error('Answer this question in the dashboard of the session running this flow.'), { statusCode: 409 });
     }
+    const choice = run.recovery.choiceRequired ? blockedStepChoice(value) : undefined;
+    if (run.recovery.choiceRequired && !choice) {
+      throw Object.assign(new Error('Choose whether Copilot should find a solution or interrupt the flow.'), { statusCode: 400 });
+    }
     await recoveryStore.flush();
     const release = await recoveryStore.claim(run.id, 'waiting');
     try {
       if (run.recovery.status !== 'waiting') throw Object.assign(new Error('This flow is not waiting for an answer.'), { statusCode: 409 });
-      (run.recovery.clarifications ??= []).push({ reason: run.recovery.reason, question: run.recovery.question, answer: value.trim() });
+      const queuedItem = queue.find((item) => item.runId === run.id);
+      if (choice === 'interrupt') {
+        delete run.recovery.choiceRequired;
+        markStopped(run);
+        if (queuedItem) queuedItem.status = 'stopped';
+        await persistRun(run);
+        const wake = answerWaiters.get(id);
+        if (wake) {
+          answerWaiters.delete(id);
+          wake();
+        }
+        return run;
+      }
+      const answer = choice === 'solution'
+        ? `Please try to find a solution. User's answer: ${value.trim()}`
+        : value.trim();
+      (run.recovery.clarifications ??= []).push({ reason: run.recovery.reason, question: run.recovery.question, answer });
       run.ownerSessionId = ownerSessionId;
       run.recovery.status = 'running';
-      const queuedItem = queue.find((item) => item.runId === run.id);
       if (queuedItem) queuedItem.status = 'running';
+      delete run.recovery.choiceRequired;
       delete run.recovery.question;
       delete run.recovery.reason;
       await persistRun(run);
@@ -908,8 +941,10 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         item.runId = run.id;
         await completion;
         const tasks = runTasks(run);
-        item.status = tasks.some((task) => task.status === 'failed') ? 'failed'
-          : tasks.some((task) => task.status === 'blocked') ? 'blocked' : 'done';
+        if (item.status !== 'stopped') {
+          item.status = tasks.some((task) => task.status === 'failed') ? 'failed'
+            : tasks.some((task) => task.status === 'blocked') ? 'blocked' : 'done';
+        }
       }
     } finally {
       queueProcessing = false;
