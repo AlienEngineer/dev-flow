@@ -1498,11 +1498,12 @@ describe('dev-flow', () => {
     const run = workflow.start('Add greeting support');
     await waitFor(() => run.recovery.status === 'waiting');
     expect(prompts).toHaveLength(1);
-    expect(run.recovery.question).toBe('Should empty input be rejected?');
+    expect(run.recovery.question).toContain('Should Copilot try to find a solution, or should it interrupt the flow?');
+    expect(run.recovery.question).toContain('Should empty input be rejected?');
     expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
-    await workflow.answer(run.id, 'Yes, reject empty input.');
+    await workflow.answer(run.id, 'Have Copilot find a solution: reject empty input.');
     await waitFor(() => run.recovery.status === 'completed');
-    expect(prompts[1]).toContain('Answer: Yes, reject empty input.');
+    expect(prompts[1]).toContain("Answer: Please try to find a solution. User's answer: Have Copilot find a solution: reject empty input.");
     expect(run.implementation.verification.status).toBe('done');
   });
 
@@ -1802,7 +1803,7 @@ describe('dev-flow', () => {
     expect(prompts.filter((prompt) => prompt.includes('Current task:\n2.')).length).toBe(1);
   });
 
-  test('runs implementation only after setup and reports a blocked implementation', async () => {
+  test('C1 asks how to handle a blocked implementation and waits for user input', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     let finish!: (value: string) => void;
     const implementation = new Promise<string>((resolve) => { finish = resolve; });
@@ -1821,12 +1822,53 @@ describe('dev-flow', () => {
     finish('{"status":"blocked","summary":"Missing requirement","question":"Which format should be used?","commitMessage":""}');
     await waitFor(() => run.recovery.status === 'waiting');
     expect(run.implementation.output).toContain('Missing requirement');
-    expect(run.recovery.question).toBe('Which format should be used?');
+    expect(run.recovery.question).toContain('Should Copilot try to find a solution, or should it interrupt the flow?');
+    expect(run.recovery.question).toContain('Which format should be used?');
+    expect(run.recovery.currentStepId).toBe('implementation-1');
     expect(run.implementation.tasks[0].status).toBe('waiting');
     expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
   });
 
-  test('accepts a clarification and continues the queued flow before starting the next one', async () => {
+  test('C3 interrupts a blocked flow and preserves its checkpoint', async () => {
+    const { directory, worktreeDirectory, root } = await setupRepository();
+    const prompts: string[] = [];
+    let clients = 0;
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      recoveryDirectory: join(root, 'recovery'),
+      getWorkingDirectory: async () => directory,
+      createClient: () => {
+        clients++;
+        return fakeClient(Promise.resolve('feature/blocked-interrupt'), undefined, {
+          planning: Promise.resolve('{"tasks":["First task","Second task"]}'),
+          implementationResponses: [JSON.stringify({
+            status: 'blocked', summary: 'Missing requirement', question: 'Which format should be used?', commitMessage: '',
+          })],
+          onPrompt: (prompt) => prompts.push(prompt),
+        });
+      },
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    workflow.enqueue('Implement the request');
+    await waitFor(() => workflow.listQueue()[0].status === 'waiting');
+    const run = workflow.list()[0];
+    const lastCompletedStepId = run.recovery.lastCompletedStepId;
+
+    await workflow.answer(run.id, 'Interrupt the flow');
+    await waitFor(() => workflow.listQueue()[0].status === 'stopped');
+    const persisted = (await workflow.listPersisted())[0];
+    expect(run.recovery).toMatchObject({ status: 'stopped', currentStepId: 'implementation-1', lastCompletedStepId });
+    expect(run.implementation.tasks.map((task: { status: string }) => task.status)).toEqual(['stopped', 'pending']);
+    expect(run.implementation.status).toBe('stopped');
+    expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
+    expect(persisted.recovery).toMatchObject({ status: 'stopped', currentStepId: 'implementation-1', lastCompletedStepId });
+    expect(persisted.implementation.tasks.map((task: { status: string }) => task.status)).toEqual(['stopped', 'pending']);
+    expect(clients).toBe(1);
+    expect(prompts.filter((prompt) => prompt.includes('Current task:\n1.'))).toHaveLength(1);
+  });
+
+  test('C2 routes the find-solution choice through Copilot before continuing the queue', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     let clients = 0;
     const prompts: string[] = [];
@@ -1853,7 +1895,8 @@ describe('dev-flow', () => {
     workflow.enqueue('Implement the second request');
     await waitFor(() => workflow.listQueue()[0].status === 'waiting');
     const run = workflow.list().find((entry) => entry.recovery.status === 'waiting')!;
-    expect(run.recovery.question).toBe('Which format should be used?');
+    expect(run.recovery.question).toContain('Should Copilot try to find a solution, or should it interrupt the flow?');
+    expect(run.recovery.question).toContain('Which format should be used?');
     expect(workflow.listQueue()[1].status).toBe('pending');
     expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
 
@@ -1862,13 +1905,16 @@ describe('dev-flow', () => {
     });
     expect((await send('JSON', 'http://example.com')).status).toBe(403);
     expect((await send('   ')).status).toBe(400);
-    expect((await send('Use JSON.')).status).toBe(200);
+    expect((await send('Use JSON.')).status).toBe(400);
+    expect(run.recovery.status).toBe('waiting');
+    expect((await send('Have Copilot find a solution using JSON.')).status).toBe(200);
     expect((await send('Use XML.')).status).toBe(409);
     await waitFor(() => workflow.listQueue().every((item) => item.status === 'done'));
-    const continuedPrompt = prompts.find((prompt) => prompt.includes('Answer: Use JSON.'));
+    const continuedPrompt = prompts.find((prompt) => prompt.includes("Answer: Please try to find a solution. User's answer: Have Copilot find a solution using JSON."));
     expect(continuedPrompt).toContain('Obstacle: Implementation blocked: The format is unspecified');
+    expect(continuedPrompt).toContain('Current task:\n1. Add greeting support');
     expect(run.recovery.status).toBe('completed');
-    expect(run.recovery.clarifications[0].answer).toBe('Use JSON.');
+    expect(run.recovery.clarifications[0].answer).toBe("Please try to find a solution. User's answer: Have Copilot find a solution using JSON.");
   });
 
   test('only the owning live session can answer a waiting flow', async () => {
@@ -1903,9 +1949,9 @@ describe('dev-flow', () => {
     await expect(other.answer(run.id, 'JSON')).rejects.toMatchObject({ statusCode: 409 });
     await owner.close();
     ownerActive = false;
-    const resumed = await other.answer(run.id, 'JSON');
+    const resumed = await other.answer(run.id, 'Have Copilot find a solution using JSON.');
     await waitFor(() => resumed.recovery.status === 'completed');
-    expect(resumed.recovery.clarifications[0].answer).toBe('JSON');
+    expect(resumed.recovery.clarifications[0].answer).toBe("Please try to find a solution. User's answer: Have Copilot find a solution using JSON.");
   });
 
   test('rejects a dirty checkout without creating a branch', async () => {
@@ -2177,7 +2223,8 @@ describe('dev-flow', () => {
     expect(run.integration.map((task: { status: string }) => task.status))
       .toEqual(['done', 'waiting', 'pending', 'pending', 'pending', 'pending']);
     expect(run.recovery.status).toBe('waiting');
-    expect(run.recovery.question).toBe(conflictQuestion);
+    expect(run.recovery.question).toContain('Should Copilot try to find a solution, or should it interrupt the flow?');
+    expect(run.recovery.question).toContain(conflictQuestion);
     expect(conflictAttempts).toBe(1);
     await expect(git('git', ['--git-dir', remote, 'rev-parse', '--verify', 'refs/heads/feature/unresolved']))
       .rejects.toThrow();
