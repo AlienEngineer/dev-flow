@@ -688,7 +688,7 @@
     function renderQueue() {
       queueList.replaceChildren();
       const pending = queuedPrompts.filter((entry) => entry.status === 'pending');
-      for (const entry of queuedPrompts) {
+      for (const entry of pending) {
         const item = document.createElement('li');
         item.className = 'queue-item';
         const prompt = document.createElement('p');
