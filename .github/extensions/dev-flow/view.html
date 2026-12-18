@@ -415,6 +415,31 @@
       { id: 'merge-pr', label: 'Merge the PR when all checks pass', status: 'pending', output: '' },
       { id: 'pull-main', label: 'Pull latest changes from main', status: 'pending', output: '' },
     ];
+    function runTaskGroups(run) {
+      const setupTasks = run?.tasks || initialTasks;
+      const planningTask = run?.planning || initialPlanning;
+      const testCaseTask = run?.testCase || initialTestCase;
+      const implementationTask = run?.implementation || initialImplementation;
+      const implementationVerification = run?.implementation?.verification || initialImplementationVerification;
+      const implementationStageTasks = run?.implementation?.tasks?.length
+        ? [...run.implementation.tasks, implementationVerification]
+        : [implementationTask, implementationVerification];
+      const integration = run?.integration || initialIntegration;
+      return {
+        setupTasks,
+        planningTask,
+        testCaseTask,
+        implementationTask,
+        implementationStageTasks,
+        integration,
+        currentTasks: [...setupTasks, planningTask, testCaseTask, ...implementationStageTasks, ...integration],
+      };
+    }
+    function completionPercentage(run) {
+      const { currentTasks } = runTaskGroups(run);
+      const completed = currentTasks.filter((task) => ['done', 'skipped'].includes(task.status)).length;
+      return Math.round(completed / currentTasks.length * 100);
+    }
     async function refresh() {
       try {
         const [response, runResponse, queueResponse] = await Promise.all([
@@ -471,7 +496,7 @@
           selectedRun = newRun.id;
           selectedTask = undefined;
         }
-        const sessionKey = JSON.stringify([data.sessions, data.currentSession, runs.map(({ id, branch, recovery }) => [id, branch, recovery?.status])]);
+        const sessionKey = JSON.stringify([data.sessions, data.currentSession, runs.map((run) => [run.id, run.branch, run.recovery?.status, completionPercentage(run)])]);
         if (sessionKey !== renderedSessions) {
           list.replaceChildren();
           for (const id of data.sessions) {
@@ -495,7 +520,7 @@
           for (const run of runs) {
             const item = document.createElement('li');
             item.className = 'sidebar-item';
-            const button = createSidebarButton(run.branch || run.id, sidebarStatus(run.recovery?.status));
+            const button = createSidebarButton(run.branch || run.id, sidebarStatus(run.recovery?.status, run));
             button.dataset.runId = run.id;
             button.addEventListener('click', () => { selectedRun = run.id; selectedTask = undefined; renderSelection(); });
             item.append(button);
@@ -705,14 +730,16 @@
         ...run.integration,
       ]));
     }
-    function sidebarStatus(status) {
-      if (status === 'running') return { label: 'Running', className: 'running' };
+    function sidebarStatus(status, run) {
+      if (status === 'running') return { label: `${completionPercentage(run)}%`, className: 'running' };
       if (status === 'completed') return { label: 'Complete', className: 'done' };
       return { label: 'Pending', className: 'pending' };
     }
     function sessionStatus(sessionId) {
-      const statuses = runs.filter((run) => run.ownerSessionId === sessionId).map((run) => run.recovery?.status);
-      if (statuses.includes('running')) return sidebarStatus('running');
+      const sessionRuns = runs.filter((run) => run.ownerSessionId === sessionId);
+      const runningRun = sessionRuns.find((run) => run.recovery?.status === 'running');
+      if (runningRun) return sidebarStatus('running', runningRun);
+      const statuses = sessionRuns.map((run) => run.recovery?.status);
       if (statuses.length && statuses.every((status) => status === 'completed')) return sidebarStatus('completed');
       return sidebarStatus('pending');
     }
@@ -812,16 +839,10 @@
       for (const button of list.querySelectorAll('[data-session-id], [data-run-id]')) {
         button.setAttribute('aria-pressed', String(run ? button.dataset.runId === selectedRun : button.dataset.sessionId === selected));
       }
-      const setupTasks = run?.tasks || initialTasks;
-      const planningTask = run?.planning || initialPlanning;
-      const testCaseTask = run?.testCase || initialTestCase;
-      const implementationTask = run?.implementation || initialImplementation;
-      const implementationVerification = run?.implementation?.verification || initialImplementationVerification;
-      const implementationStageTasks = run?.implementation?.tasks?.length
-        ? [...run.implementation.tasks, implementationVerification]
-        : [implementationTask, implementationVerification];
-      const integration = run?.integration || initialIntegration;
-      const currentTasks = [...setupTasks, planningTask, testCaseTask, ...implementationStageTasks, ...integration];
+      const {
+        setupTasks, planningTask, testCaseTask, implementationTask,
+        implementationStageTasks, integration, currentTasks,
+      } = runTaskGroups(run);
       const completed = currentTasks.filter((task) => ['done', 'skipped'].includes(task.status)).length;
       const failed = currentTasks.find((task) => task.status === 'failed');
       const running = currentTasks.find((task) => task.status === 'running');
