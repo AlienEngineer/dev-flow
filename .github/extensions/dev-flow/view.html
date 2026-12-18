@@ -126,6 +126,13 @@
     .recovery-controls button:disabled { cursor: wait; opacity: .6; }
     #recovery-status { margin: 0; color: #9baac0; font-size: 12px; }
     #recovery-status.error { color: #ffc2c2; }
+    #failure-dialog { width: min(560px, calc(100% - 32px)); max-height: calc(100% - 32px); padding: 24px; color: #e8edf5; border: 1px solid #466185; border-radius: 12px; background: #151e2b; }
+    #failure-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+    #failure-dialog h2 { margin: 0 0 16px; font-size: 18px; }
+    #failure-dialog p { line-height: 1.5; overflow-wrap: anywhere; }
+    #failure-dialog .failure-label { margin: 16px 0 4px; color: #91a5c4; font-size: 11px; font-weight: 700; text-transform: uppercase; }
+    #failure-details { max-height: 30vh; overflow: auto; margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #failure-dialog button { margin-top: 20px; padding: 8px 12px; border: 1px solid #466185; border-radius: 6px; background: #14243b; }
     @media (max-width: 720px) {
       .layout { flex-direction: column; }
       .sidebar { position: static; width: 100%; height: auto; flex: none; border-right: 0; border-bottom: 1px solid #263449; }
@@ -263,6 +270,15 @@
       </section>
     </main>
   </div>
+  <dialog id="failure-dialog" aria-labelledby="failure-title" aria-describedby="failure-what failure-next">
+    <h2 id="failure-title">Dev Flow needs your attention</h2>
+    <p class="failure-label">What happened</p>
+    <p id="failure-what"></p>
+    <pre id="failure-details" hidden></pre>
+    <p class="failure-label">How to proceed</p>
+    <p id="failure-next"></p>
+    <button id="failure-dismiss" type="button">Got it</button>
+  </dialog>
   <script>
     const list = document.getElementById('sessions');
     const selection = document.getElementById('selection');
@@ -308,6 +324,46 @@
     const queueStatus = document.getElementById('queue-status');
     const updateButton = document.getElementById('update-button');
     const updateStatus = document.getElementById('update-status');
+    const failureDialog = document.getElementById('failure-dialog');
+    const failureTitle = document.getElementById('failure-title');
+    const failureWhat = document.getElementById('failure-what');
+    const failureDetails = document.getElementById('failure-details');
+    const failureNext = document.getElementById('failure-next');
+    const failureDismiss = document.getElementById('failure-dismiss');
+    const failurePrompts = [];
+    const reportedRunFailures = new Set();
+    const reportedFailureKeys = new Set();
+    let activeFailureAction;
+    let failureActionRequested = false;
+    function showFailurePrompt({ title, what, details = '', next, actionLabel = 'Got it', action = () => {}, key }) {
+      if (key && reportedFailureKeys.has(key)) return;
+      if (key) reportedFailureKeys.add(key);
+      failurePrompts.push({ title, what, details, next, actionLabel, action });
+      renderFailurePrompt();
+    }
+    function renderFailurePrompt() {
+      if (failureDialog.open || !failurePrompts.length) return;
+      const prompt = failurePrompts.shift();
+      failureTitle.textContent = prompt.title;
+      failureWhat.textContent = prompt.what;
+      failureDetails.textContent = prompt.details;
+      failureDetails.hidden = !prompt.details;
+      failureNext.textContent = prompt.next;
+      failureDismiss.textContent = prompt.actionLabel;
+      activeFailureAction = prompt.action;
+      failureActionRequested = false;
+      failureDialog.showModal();
+    }
+    failureDismiss.addEventListener('click', () => {
+      failureActionRequested = true;
+      failureDialog.close();
+    });
+    failureDialog.addEventListener('close', () => {
+      if (failureActionRequested) activeFailureAction?.();
+      activeFailureAction = undefined;
+      failureActionRequested = false;
+      renderFailurePrompt();
+    });
     updateButton.addEventListener('click', async () => {
       updateButton.disabled = true;
       updateStatus.classList.remove('error');
@@ -323,6 +379,11 @@
       } catch (failure) {
         updateStatus.textContent = `Unable to update Dev Flow: ${failure.message}`;
         updateStatus.classList.add('error');
+        showFailurePrompt({
+          title: 'Dev Flow update failed',
+          what: failure.message,
+          next: 'Check the error details, resolve the update issue, then try the update again.',
+        });
       } finally {
         updateButton.disabled = false;
       }
@@ -370,6 +431,36 @@
         currentSessionId = data.currentSession;
         const previousRunIds = new Set(runs.map((run) => run.id));
         runs = runData.runs.filter((run) => !removedRunIds.has(run.id));
+        const failedRunIds = new Set();
+        for (const run of runs) {
+          if (run.recovery?.status !== 'failed') continue;
+          failedRunIds.add(run.id);
+          if (reportedRunFailures.has(run.id)) continue;
+          reportedRunFailures.add(run.id);
+          const failedTask = [
+            ...(run.tasks || []), run.planning, run.testCase, run.implementation,
+            ...(run.implementation?.tasks || []),
+            ...(run.implementation?.verification ? [run.implementation.verification] : []),
+            ...(run.integration || []),
+          ].find((task) => task?.status === 'failed');
+          showFailurePrompt({
+            title: 'Development flow failed',
+            what: `${run.branch || run.id}${failedTask ? ` failed during ${failedTask.label}` : ' failed'}.`,
+            details: failedTask?.output || '',
+            next: failedTask
+              ? `Select "${failedTask.label}" to inspect its full output. Fix the issue, then use Retry failed flow to retry from the failed step.`
+              : 'Inspect the failed task output, resolve the issue, then use Retry failed flow.',
+            actionLabel: failedTask ? 'View task output' : 'Got it',
+            action: failedTask ? () => {
+              selectedRun = run.id;
+              selectedTask = failedTask.id;
+              renderSelection();
+            } : undefined,
+          });
+        }
+        for (const runId of reportedRunFailures) {
+          if (!failedRunIds.has(runId)) reportedRunFailures.delete(runId);
+        }
         sessionCount.textContent = String(new Set([...data.sessions, ...runs.map((run) => run.id)]).size);
         if (!data.sessions.includes(selected)) {
           selected = data.sessions.includes(data.currentSession) ? data.currentSession : data.sessions[0];
@@ -425,12 +516,19 @@
         renderQueue();
         connection.textContent = 'Live';
         connection.classList.add('live');
+        reportedFailureKeys.delete('sessions-refresh');
         renderSelection();
       } catch (failure) {
         error.textContent = `Unable to update sessions: ${failure.message}`;
         error.hidden = false;
         connection.textContent = 'Disconnected';
         connection.classList.remove('live');
+        showFailurePrompt({
+          title: 'Could not refresh Dev Flow',
+          what: failure.message,
+          next: 'Check that Dev Flow is still running and connected, then retry after the connection is restored.',
+          key: 'sessions-refresh',
+        });
       }
     }
     async function hideSession(id, button) {
@@ -452,6 +550,11 @@
         removeError = 'Unable to hide session: ' + failure.message;
         error.textContent = removeError;
         error.hidden = false;
+        showFailurePrompt({
+          title: 'Could not hide session',
+          what: failure.message,
+          next: 'The session was not hidden. Check the error and try hiding it again.',
+        });
       } finally {
         button.disabled = false;
       }
@@ -486,6 +589,11 @@
         removeError = 'Unable to remove session: ' + failure.message;
         error.textContent = removeError;
         error.hidden = false;
+        showFailurePrompt({
+          title: 'Could not remove flow',
+          what: failure.message,
+          next: 'The flow record was not removed. Check the error and try again.',
+        });
       } finally {
         button.disabled = false;
         button.textContent = 'X';
@@ -549,6 +657,11 @@
       } catch (failure) {
         queueStatus.textContent = `Unable to update queue: ${failure.message}`;
         queueStatus.classList.add('error');
+        showFailurePrompt({
+          title: 'Could not update the queue',
+          what: failure.message,
+          next: 'The queue change was not completed. Check the error and try the action again.',
+        });
       } finally {
         renderQueue();
       }
@@ -795,6 +908,11 @@
       } catch (failure) {
         recoveryStatus.textContent = `Unable to ${action} flow: ${failure.message}`;
         recoveryStatus.classList.add('error');
+        showFailurePrompt({
+          title: `Could not ${action} flow`,
+          what: failure.message,
+          next: 'The flow was not restarted. Review its task output, resolve the issue, then try again.',
+        });
         await refresh();
       } finally {
         recoveryButton.disabled = false;
@@ -817,6 +935,11 @@
       } catch (failure) {
         instructionStatus.textContent = 'Unable to open project instructions: ' + failure.message;
         instructionStatus.classList.add('error');
+        showFailurePrompt({
+          title: 'Could not open project instructions',
+          what: failure.message,
+          next: 'Check that the project files and text editor are accessible, then try opening the instructions again.',
+        });
       } finally {
         button.disabled = false;
       }

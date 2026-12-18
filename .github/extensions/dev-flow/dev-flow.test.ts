@@ -384,6 +384,12 @@ describe('dev-flow', () => {
     const html = await fetch(url);
     expect(html.status).toBe(200);
     const page = await html.text();
+    const clientScript = page.match(/<script>([\s\S]*)<\/script>/)?.[1];
+    expect(clientScript).toBeDefined();
+    expect(() => new Function(clientScript!)).not.toThrow();
+    expect(page).toContain('<dialog id="failure-dialog" aria-labelledby="failure-title" aria-describedby="failure-what failure-next">');
+    expect(page).toContain('showFailurePrompt({');
+    expect(page).toContain('Retry failed flow to retry from the failed step.');
     expect(page).toContain('aria-label="Repository Setup, Task Planning, Test-case Author, Implementation, Integration"');
     expect(page).not.toContain('Test-writer');
     expect(page).toContain("removeButton.textContent = 'X';");
