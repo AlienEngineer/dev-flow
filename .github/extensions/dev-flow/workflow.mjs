@@ -634,9 +634,10 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             current.status = 'running';
             current.output += '\nResolving merge conflicts.\n';
             try {
-              await implementConflicts(conflicts, previousFailure);
+              const resolution = await implementConflicts(conflicts, previousFailure);
               current.finishedAt = now();
               current.status = 'done';
+              return resolution;
             } catch (error) {
               current.finishedAt = now();
               current.status = closed ? 'stopped' : 'failed';
@@ -657,7 +658,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       async function implementConflicts(conflicts, previousFailure = '') {
         if (!implementationSession) throw new Error('The implementation session is unavailable for conflict resolution.');
         const resolution = await implementationSession.sendAndWait({
-          prompt: `Resolve the merge conflicts in ${worktree} on branch ${run.branch}. Only modify these paths: ${JSON.stringify(conflicts)}. Do not stage or commit changes. Preserve the intent of the original request. If blocked, explain the obstacle in summary and ask a specific question that would unblock the work in question; never request secrets. Otherwise set question to an empty string.${instructions.integration ? `\n\nProject-specific integration instructions:\n${instructions.integration}` : ''}${previousFailure ? `\n\nThe previous conflict-resolution attempt did not resolve the conflicts. Diagnose and fix this specific problem before returning:\n${previousFailure}` : ''}\n\n${prompt}`,
+          prompt: `Resolve the merge conflicts in ${worktree} on branch ${run.branch}. Only modify these paths: ${JSON.stringify(conflicts)}. Do not stage or commit changes. Preserve the intent of the original request. Inspect the repository state to determine whether each conflict is resolved; never ask the user to confirm that conflicts are resolved. Report blocked only if the repository still contains unresolved conflicts that you cannot resolve. If blocked, explain the obstacle in summary and ask a specific question that would unblock the work in question; never request secrets. Otherwise set question to an empty string.${instructions.integration ? `\n\nProject-specific integration instructions:\n${instructions.integration}` : ''}${previousFailure ? `\n\nThe previous conflict-resolution attempt did not resolve the conflicts. Diagnose and fix this specific problem before returning:\n${previousFailure}` : ''}\n\n${prompt}`,
           responseSchema: {
             type: 'object',
             properties: {
@@ -671,7 +672,10 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           },
         }, 1200000);
         const value = JSON.parse(resolution?.data?.content ?? '');
-        if (value.status !== 'completed') throw Object.assign(new Error(`Implementation blocked: ${value.summary}`), { question: value.question });
+        if (!['completed', 'blocked'].includes(value.status)) {
+          throw new Error('Implementation agent returned an invalid conflict-resolution result.');
+        }
+        return value;
       }
     } catch (error) {
       if (closed) {

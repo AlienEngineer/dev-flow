@@ -42,7 +42,7 @@ export async function integrate({ run, git, gh, initialHead, sourceDirectory, so
       let previousFailure = '';
       for (let attempt = 1; attempt <= conflictResolutionAttempts; attempt++) {
         try {
-          await resolveConflicts(conflicts, previousFailure);
+          const resolution = await resolveConflicts(conflicts, previousFailure);
           if ((await git(worktree, ['branch', '--show-current'], merge)).trim() !== run.branch ||
               (await git(worktree, ['rev-parse', 'HEAD'], merge)).trim() !== mergeStart ||
               (await git(worktree, ['rev-parse', '--verify', 'MERGE_HEAD'], merge)).trim() !== mergeTarget) {
@@ -56,7 +56,14 @@ export async function integrate({ run, git, gh, initialHead, sourceDirectory, so
             throw new Error('Conflict resolution changed unrelated files.');
           }
           const markers = await conflictMarkers(conflicts);
-          if (markers) throw new Error(`Unresolved conflict markers remain:\n${markers}`);
+          if (markers) {
+            const error = new Error(`Unresolved conflict markers remain:\n${markers}`);
+            if (resolution?.status === 'blocked') {
+              error.message = `${resolution.summary}\n${error.message}`;
+              error.question = resolution.question;
+            }
+            throw error;
+          }
           await git(worktree, ['add', '--', ...conflicts], merge);
           await git(worktree, ['diff', '--cached', '--check'], merge);
           break;
