@@ -100,7 +100,7 @@ async function setupRunServer(runs: ReturnType<typeof completedSession>[] = []) 
   await workflow.ready;
   const server = createServer(async () => [], 'session-a', workflow);
   cleanup.push(() => server.close());
-  return { url: await server.open(), workflow };
+  return { url: await server.open(), workflow, recoveryDirectory };
 }
 
 async function waitFor(predicate: () => boolean) {
@@ -278,6 +278,49 @@ describe('dev-flow', () => {
     cleanup.pop();
     cleanup.push(() => duplicate.close());
     expect(await registry.list()).toEqual(['session-a']);
+  });
+
+  test('C1 omits unavailable session records from the available-session list', async () => {
+    const { directory, registry } = await setupRegistry('session-1');
+    const staleFile = join(directory, 'stale-session.json');
+    await writeFile(staleFile, JSON.stringify({ sessionId: 'session-2', updatedAt: 0 }));
+    const server = createServer(() => registry.list(), 'session-1');
+    cleanup.push(() => server.close());
+    const url = await server.open();
+
+    const response = await fetch(url + 'sessions');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ sessions: ['session-1'], currentSession: 'session-1' });
+    await expect(access(staleFile)).rejects.toThrow();
+  });
+
+  test('C2 omits a session after its underlying registration is removed', async () => {
+    const { directory, registry } = await setupRegistry('observer-session');
+    const session = await registerSession(directory, 'session-1', (error: Error) => { throw error; });
+    cleanup.push(() => session.close());
+    const server = createServer(() => registry.list(), 'observer-session');
+    cleanup.push(() => server.close());
+    const url = await server.open();
+
+    expect((await (await fetch(url + 'sessions')).json()).sessions).toContain('session-1');
+    await session.close();
+    const response = await fetch(url + 'sessions');
+    expect(response.status).toBe(200);
+    expect((await response.json()).sessions).not.toContain('session-1');
+  });
+
+  test('C3 loads without user action when a stored session reference is stale', async () => {
+    const { directory, registry } = await setupRegistry('observer-session');
+    const staleFile = join(directory, 'stale-session.json');
+    await writeFile(staleFile, JSON.stringify({ sessionId: 'session-1', updatedAt: 0 }));
+    const server = createServer(() => registry.list(), 'observer-session');
+    cleanup.push(() => server.close());
+    const url = await server.open();
+
+    const response = await fetch(url + 'sessions');
+    expect(response.status).toBe(200);
+    expect((await response.json()).sessions).toEqual(['observer-session']);
+    await expect(access(staleFile)).rejects.toThrow();
   });
 
   test('shares active task output with other Dev Flow sessions', async () => {
@@ -647,6 +690,34 @@ describe('dev-flow', () => {
       expect(await removal.json()).toEqual({ id });
     }
     expect((await (await fetch(url + 'runs')).json()).runs).toEqual([]);
+  });
+
+  test('omits missing runs from the dashboard list even when stale snapshots remain', async () => {
+    const staleRun = { ...completedSession('missing-run'), recovery: { status: 'failed' } };
+    const workflow: any = {
+      list: () => [staleRun],
+      listPersisted: async () => [],
+      context: async () => '/repo',
+    };
+    const server = createServer(async () => [], 'session-a', workflow, async () => [staleRun]);
+    cleanup.push(() => server.close());
+    const url = await server.open();
+
+    const response = await fetch(url + 'runs');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ runs: [], cwd: '/repo' });
+  });
+
+  test('clears stale in-memory state when its persisted run record is missing', async () => {
+    const staleRun = { ...completedSession('deleted-run'), recovery: { status: 'failed', currentStepId: null, lastCompletedStepId: null } };
+    const { url, workflow, recoveryDirectory } = await setupRunServer([staleRun]);
+    expect(workflow.list().map((run: { id: string }) => run.id)).toEqual(['deleted-run']);
+
+    await rm(join(recoveryDirectory, 'deleted-run.json'));
+    const response = await fetch(url + 'runs');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ runs: [], cwd: expect.any(String) });
+    expect(workflow.list()).toEqual([]);
   });
 
   test('C4 leaves other sessions unchanged when removal targets a missing session', async () => {
@@ -1882,7 +1953,7 @@ describe('dev-flow', () => {
     const workflow = {
       start(prompt: string) { prompts.push(prompt); return { id: 'run' }; },
       list() { return [{ id: 'run' }]; },
-      listPersisted: async () => [],
+      listPersisted: async () => [{ id: 'run' }],
       context: async () => '/repo',
     };
     const server = createServer(async () => [], 'session-a', workflow);

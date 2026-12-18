@@ -876,7 +876,12 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
     async listPersisted() {
       await ready;
       await recoveryStore.flush();
-      return recoveryStore.load();
+      const persistedRuns = await recoveryStore.load();
+      const persistedRunIds = new Set(persistedRuns.map((run) => run.id));
+      for (const id of runs.keys()) {
+        if (!persistedRunIds.has(id) && id !== activeRun?.id) runs.delete(id);
+      }
+      return persistedRuns;
     },
     list() { return [...runs.values()]; },
     ready,
