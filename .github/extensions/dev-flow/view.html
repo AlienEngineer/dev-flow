@@ -45,21 +45,10 @@
     .context span { color: #b8c8df; background: #151e2b; border-radius: 6px; padding: 8px 10px; font-size: 12px; overflow-wrap: anywhere; }
     .instruction-status { min-height: 18px; margin: 0 0 16px; color: #9baac0; font-size: 12px; overflow-wrap: anywhere; }
     .instruction-status.error { color: #ffc2c2; }
-    .prompt-queue { padding: 20px; margin: 0 0 24px; border: 1px solid #29374b; border-radius: 12px; background: #151e2b; }
-    .prompt-queue h2 { margin: 0 0 8px; font-size: 14px; }
-    #queue-status { min-height: 18px; margin: 0; color: #9baac0; font-size: 12px; }
-    #queue-status.error { color: #ffc2c2; }
-    .queue-list { display: grid; gap: 8px; margin: 16px 0 0; padding: 0; list-style: none; }
-    .queue-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid #263449; border-radius: 8px; background: #0e1520; }
-    .queue-prompt { min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; }
     .queue-state { flex-shrink: 0; color: #91a5c4; font-size: 11px; text-transform: capitalize; }
     .queue-state.running { color: #b0cfff; }
     .queue-state.done { color: #8aebba; }
     .queue-state.failed, .queue-state.blocked { color: #ffc2c2; }
-    .queue-meta { display: grid; justify-items: end; gap: 8px; flex-shrink: 0; }
-    .queue-actions { display: flex; gap: 4px; }
-    .queue-actions button { padding: 4px 6px; border: 1px solid #466185; border-radius: 5px; background: #14243b; font-size: 11px; }
-    .queue-actions button:disabled { cursor: default; opacity: .5; }
     .summary { padding: 22px; margin-bottom: 24px; border: 1px solid #29374b; border-radius: 12px; background: #151e2b; }
     .summary-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
     .summary-heading strong { font-size: 14px; }
@@ -182,11 +171,6 @@
         <p class="hint">Project instructions are Markdown files in <code>.github/agent-instructions/</code>; commit changes before starting a flow.</p>
       </header>
       <p id="instruction-status" class="instruction-status" role="status" aria-live="polite"></p>
-      <section class="prompt-queue" aria-labelledby="queue-heading">
-        <h2 id="queue-heading">Things to do</h2>
-        <p id="queue-status" role="status" aria-live="polite"></p>
-        <ul id="queue-list" class="queue-list" aria-label="Queued prompts"></ul>
-      </section>
       <section class="summary" aria-label="Flow progress">
         <div class="summary-heading"><strong id="progress-label">Waiting for task activity</strong><span id="progress-count" class="summary-count">0 / 13 tasks</span></div>
         <p id="progress-detail">Select a session to view its progress.</p>
@@ -363,8 +347,6 @@
     const clarificationSubmit = document.getElementById('clarification-submit');
     const clarificationStatus = document.getElementById('clarification-status');
     const instructionStatus = document.getElementById('instruction-status');
-    const queueList = document.getElementById('queue-list');
-    const queueStatus = document.getElementById('queue-status');
     const updateButton = document.getElementById('update-button');
     const updateStatus = document.getElementById('update-status');
     const failureDialog = document.getElementById('failure-dialog');
@@ -443,7 +425,6 @@
     let runs = [];
     const removedRunIds = new Set();
     let removeError;
-    let queuedPrompts = [];
     let renderedSessions = '';
     const initialTasks = [
       { id: 'name', label: 'Create a branch name', status: 'pending', output: '' },
@@ -489,17 +470,14 @@
     }
     async function refresh() {
       try {
-        const [response, runResponse, queueResponse] = await Promise.all([
+        const [response, runResponse] = await Promise.all([
           fetch('sessions', { cache: 'no-store' }),
           fetch('runs', { cache: 'no-store' }),
-          fetch('queue', { cache: 'no-store' }),
         ]);
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         if (!runResponse.ok) throw new Error(`HTTP ${runResponse.status}`);
         const runData = await runResponse.json();
-        if (!queueResponse.ok) throw new Error(`HTTP ${queueResponse.status}`);
-        queuedPrompts = await queueResponse.json();
         currentSessionId = data.currentSession;
         const previousRunIds = new Set(runs.map((run) => run.id));
         runs = runData.runs.filter((run) => !removedRunIds.has(run.id));
@@ -599,7 +577,6 @@
           renderedSessions = sessionKey;
         }
         if (!removeError) error.hidden = true;
-        renderQueue();
         connection.textContent = 'Live';
         connection.classList.add('live');
         reportedFailureKeys.delete('sessions-refresh');
@@ -683,73 +660,6 @@
       } finally {
         button.disabled = false;
         button.textContent = 'X';
-      }
-    }
-    function renderQueue() {
-      queueList.replaceChildren();
-      const pending = queuedPrompts.filter((entry) => entry.status === 'pending');
-      for (const entry of pending) {
-        const item = document.createElement('li');
-        item.className = 'queue-item';
-        const prompt = document.createElement('p');
-        prompt.className = 'queue-prompt';
-        prompt.textContent = entry.prompt;
-        const status = document.createElement('span');
-        status.className = `queue-state ${entry.status}`;
-        status.textContent = entry.status;
-        status.setAttribute('aria-label', `Prompt ${entry.status}`);
-        const meta = document.createElement('div');
-        meta.className = 'queue-meta';
-        meta.append(status);
-        if (entry.status === 'pending') {
-          const actions = document.createElement('div');
-          actions.className = 'queue-actions';
-          const position = pending.indexOf(entry);
-          for (const [action, label, disabled] of [
-            ['up', 'Up', position === 0],
-            ['down', 'Down', position === pending.length - 1],
-            ['remove', 'Remove', false],
-          ]) {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.textContent = label;
-            button.setAttribute('aria-label', `${label} prompt: ${entry.prompt}`);
-            button.disabled = disabled;
-            button.addEventListener('click', () => updateQueue(entry, action));
-            actions.append(button);
-          }
-          meta.append(actions);
-        }
-        item.append(prompt, meta);
-        queueList.append(item);
-      }
-    }
-    async function updateQueue(entry, action) {
-      queueStatus.classList.remove('error');
-      queueStatus.textContent = action === 'remove' ? 'Removing prompt...' : `Moving prompt ${action}...`;
-      queueList.querySelectorAll('button').forEach((button) => { button.disabled = true; });
-      try {
-        const moving = action === 'up' || action === 'down';
-        const url = `queue/${encodeURIComponent(entry.id)}` + (moving ? '/move' : '');
-        const response = await fetch(url, {
-          method: moving ? 'POST' : 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          ...(moving ? { body: JSON.stringify({ direction: action }) } : {}),
-        });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-        queueStatus.textContent = action === 'remove' ? 'Prompt removed from the queue.' : `Prompt moved ${action}.`;
-        await refresh();
-      } catch (failure) {
-        queueStatus.textContent = `Unable to update queue: ${failure.message}`;
-        queueStatus.classList.add('error');
-        showFailurePrompt({
-          title: 'Could not update the queue',
-          what: failure.message,
-          next: 'The queue change was not completed. Check the error and try the action again.',
-        });
-      } finally {
-        renderQueue();
       }
     }
     function formatDuration(seconds) {

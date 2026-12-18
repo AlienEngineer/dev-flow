@@ -133,40 +133,6 @@ async function waitFor(predicate: () => boolean) {
   }
 }
 
-async function createQueueRenderer(queuedPrompts: Array<{ id: string; prompt: string; status: string }>) {
-  const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
-  const renderQueueSource = page.match(/function renderQueue\(\) \{[\s\S]*?\n    \}/)?.[0];
-  if (!renderQueueSource) throw new Error('Queue rendering logic was not found');
-
-  class FakeQueueElement {
-    children: FakeQueueElement[] = [];
-    textContent = '';
-    className = '';
-    disabled = false;
-    type = '';
-    constructor(readonly tagName: string) {}
-    append(...children: FakeQueueElement[]) { this.children.push(...children); }
-    replaceChildren() { this.children = []; }
-    setAttribute(_name: string, _value: string) {}
-    addEventListener(_event: string, _handler: () => void) {}
-  }
-
-  const queueList = new FakeQueueElement('ul');
-  const renderQueue = new Function(
-    'queueList', 'queuedPrompts', 'document', 'updateQueue',
-    `${renderQueueSource}\nreturn renderQueue;`,
-  )(
-    queueList, queuedPrompts,
-    { createElement: (tag: string) => new FakeQueueElement(tag) },
-    () => {},
-  ) as () => void;
-
-  return {
-    renderQueue,
-    prompts: () => queueList.children.map((item) => item.children[0].textContent),
-  };
-}
-
 function flowArrowStates(page: string, taskStatus: string) {
   const stageStatusSource = page.match(/function stageStatus\(stageTasks\) \{[\s\S]*?\n    \}/)?.[0];
   const completedLinksSource = page.match(/const completedLinks = \{([\s\S]*?)\n      \};/)?.[1];
@@ -606,7 +572,6 @@ describe('dev-flow', () => {
     expect(page).not.toContain('queue-form');
     expect(page).not.toContain('Add to queue');
     expect(page).not.toContain('Describe the change to implement');
-    expect(page).toContain('<h2 id="queue-heading">Things to do</h2>');
     expect(page).toContain('data-instruction-step="setup"');
     expect(page).toContain('data-instruction-step="planning"');
     expect(page).toContain('data-instruction-step="implementation"');
@@ -615,75 +580,33 @@ describe('dev-flow', () => {
     expect(page).toContain("fetch('instructions/open'");
     expect(page).not.toContain('instructions-form');
     expect(page).not.toContain('Save instructions');
-    expect(page).toContain('id="queue-list"');
     expect(page).toContain('id="recovery-controls"');
     expect(page).toContain("run?.recovery?.status === 'failed' ? 'retry'");
     expect(page).toContain("run?.recovery?.status === 'stopped' ? 'resume'");
     expect(page).toContain("fetch(`runs/${encodeURIComponent(run.id)}/${action}`");
-    expect(page).toContain('queue-actions');
-    expect(page).toContain('updateQueue(entry, action)');
     const sessions = await fetch(`${url}sessions`);
     expect(await sessions.json()).toEqual({ sessions: ['session-a'], currentSession: 'session-a' });
     expect((await fetch(new URL('/', url))).status).toBe(404);
     expect((await fetch(url, { method: 'POST' })).status).toBe(405);
   });
 
-  test('C1 shows pending work while excluding completed work', async () => {
-    const queuedPrompts = [
-      { id: 'review', prompt: 'Review draft', status: 'pending' },
-      { id: 'tests', prompt: 'Update tests', status: 'pending' },
-      { id: 'release', prompt: 'Ship release', status: 'done' },
-    ];
-    const queue = await createQueueRenderer(queuedPrompts);
+  test('C1 removes the pictured panel without changing other dashboard content', async () => {
+    const { url } = await setupRunServer();
+    const response = await fetch(url);
+    expect(response.status).toBe(200);
+    const page = await response.text();
 
-    queue.renderQueue();
-
-    expect(queue.prompts()).toEqual(['Review draft', 'Update tests']);
-    expect(queue.prompts()).not.toContain('Ship release');
-  });
-
-  test('C2 shows no work when nothing is pending', async () => {
-    const queue = await createQueueRenderer([
-      { id: 'review', prompt: 'Review draft', status: 'done' },
-      { id: 'tests', prompt: 'Update tests', status: 'done' },
-    ]);
-
-    queue.renderQueue();
-
-    expect(queue.prompts()).toEqual([]);
-  });
-
-  test('C3 removes work from the side panel when it is completed', async () => {
-    const review = { id: 'review', prompt: 'Review draft', status: 'pending' };
-    const queue = await createQueueRenderer([review]);
-
-    queue.renderQueue();
-    expect(queue.prompts()).toEqual(['Review draft']);
-
-    review.status = 'done';
-    queue.renderQueue();
-
-    expect(queue.prompts()).not.toContain('Review draft');
-  });
-
-  test('Things to do excludes all non-pending queue states', async () => {
-    const queuedPrompts = [
-      { id: 'pending-1', prompt: 'Pending prompt one', status: 'pending' },
-      { id: 'running', prompt: 'Running prompt', status: 'running' },
-      { id: 'waiting', prompt: 'Waiting prompt', status: 'waiting' },
-      { id: 'done', prompt: 'Completed prompt', status: 'done' },
-      { id: 'failed', prompt: 'Failed prompt', status: 'failed' },
-      { id: 'blocked', prompt: 'Blocked prompt', status: 'blocked' },
-      { id: 'stopped', prompt: 'Stopped prompt', status: 'stopped' },
-      { id: 'pending-2', prompt: 'Pending prompt two', status: 'pending' },
-    ];
-    const queue = await createQueueRenderer(queuedPrompts);
-
-    queue.renderQueue();
-
-    expect(queue.prompts()).toEqual([
-      'Pending prompt one', 'Pending prompt two',
-    ]);
+    expect(page).not.toContain('Things to do');
+    expect(page).not.toContain('prompt-queue');
+    expect(page).not.toContain('queue-list');
+    expect(page).not.toContain('queue-actions');
+    expect(page).not.toContain('function renderQueue()');
+    expect(page).not.toContain('function updateQueue(');
+    expect(page).not.toContain("fetch('queue'");
+    expect(page).toContain('<h1>Development flow</h1>');
+    expect(page).toContain('<section class="summary" aria-label="Flow progress">');
+    expect(page).toContain('<div class="section-heading"><h2>Agent flow</h2>');
+    expect(page).toContain('<aside class="sidebar" aria-label="Dev Flow sessions">');
   });
 
   test('C1 presents multiple selectable answers and an Other option', async () => {
