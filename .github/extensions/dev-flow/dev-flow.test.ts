@@ -134,10 +134,54 @@ function flowLinkAttributes(page: string, id: string) {
   };
 }
 
-function sidebarPanelStatus(page: string, sessionId: string, runs: Array<{ ownerSessionId: string; recovery?: { status: string } }>) {
-  const functions = ['sidebarStatus', 'sessionStatus', 'createSidebarButton'].map((name) => {
-    const source = page.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n    \\}`))?.[0];
-    if (!source) throw new Error(`Sidebar ${name} logic was not found`);
+type SidebarTask = { status: string };
+type SidebarRun = {
+  id?: string;
+  branch?: string;
+  ownerSessionId: string;
+  recovery?: { status: string };
+  tasks?: SidebarTask[];
+  planning?: SidebarTask;
+  testCase?: SidebarTask;
+  implementation?: SidebarTask & { tasks?: SidebarTask[]; verification?: SidebarTask };
+  integration?: SidebarTask[];
+};
+
+function sidebarProgressRun(options: {
+  setupStatuses?: string[];
+  planningStatus?: string;
+  testCaseStatus?: string;
+  implementationStatuses?: string[];
+  verificationStatus?: string;
+  integrationStatuses?: string[];
+} = {}): SidebarRun {
+  const setupStatuses = options.setupStatuses || ['done'];
+  const planningStatus = options.planningStatus || 'done';
+  const testCaseStatus = options.testCaseStatus || 'pending';
+  const implementationStatuses = options.implementationStatuses || ['done'];
+  const verificationStatus = options.verificationStatus || 'running';
+  const integrationStatuses = options.integrationStatuses || ['pending'];
+  return {
+    id: 'run-a',
+    branch: 'feature/session-a',
+    ownerSessionId: 'session-a',
+    recovery: { status: 'running' },
+    tasks: setupStatuses.map((status) => ({ status })),
+    planning: { status: planningStatus },
+    testCase: { status: testCaseStatus },
+    implementation: {
+      status: 'running',
+      tasks: implementationStatuses.map((status) => ({ status })),
+      verification: { status: verificationStatus },
+    },
+    integration: integrationStatuses.map((status) => ({ status })),
+  };
+}
+
+function sidebarPanelStatus(page: string, sessionId: string, runs: SidebarRun[]) {
+  const functions = ['runTaskGroups', 'completionPercentage', 'sidebarStatus', 'sessionStatus', 'createSidebarButton'].map((name) => {
+    const source = page.match(new RegExp('function ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n    \\}'))?.[0];
+    if (!source) throw new Error('Sidebar ' + name + ' logic was not found');
     return source;
   });
   const document = {
@@ -148,16 +192,21 @@ function sidebarPanelStatus(page: string, sessionId: string, runs: Array<{ owner
       };
     },
   };
-  const sidebar = new Function('runs', 'document', `${functions.join('\n')}; return { sessionStatus, createSidebarButton };`)(runs, document);
+  const sidebar = new Function('runs', 'document', functions.join('\n') + '\nreturn { sessionStatus, createSidebarButton };')(runs, document);
   const button = sidebar.createSidebarButton(sessionId, sidebar.sessionStatus(sessionId));
   const badge = button.children[1];
   return { label: badge.textContent, className: badge.className };
 }
 
-function sidebarRefreshKey(page: string, sessions: string[], currentSession: string, runs: Array<{ id: string; branch: string; recovery?: { status: string } }>) {
+function sidebarRefreshKey(page: string, sessions: string[], currentSession: string, runs: SidebarRun[]) {
+  const functions = ['runTaskGroups', 'completionPercentage'].map((name) => {
+    const source = page.match(new RegExp('function ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n    \\}'))?.[0];
+    if (!source) throw new Error('Sidebar ' + name + ' logic was not found');
+    return source;
+  });
   const expression = page.match(/const sessionKey = ([^\n]+);/)?.[1];
   if (!expression) throw new Error('Sidebar refresh key was not found');
-  return new Function('data', 'runs', `return ${expression};`)({ sessions, currentSession }, runs);
+  return new Function('data', 'runs', functions.join('\n') + '\nreturn ' + expression + ';')({ sessions, currentSession }, runs);
 }
 
 function fakeClient(response: Promise<string>, implementation = Promise.resolve('{"status":"completed","summary":"Done","commitMessage":"feat: add greeting"}'), options: {
@@ -511,11 +560,9 @@ describe('dev-flow', () => {
     expect(sidebarPanelStatus(page, 'session-a', [])).toMatchObject({ label: 'Pending' });
   });
 
-  test('C2 labels an actively executing session Running in the side panel', async () => {
+  test('C2 labels an actively executing session with its completion percentage', async () => {
     const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
-    expect(sidebarPanelStatus(page, 'session-a', [
-      { ownerSessionId: 'session-a', recovery: { status: 'running' } },
-    ])).toMatchObject({ label: 'Running' });
+    expect(sidebarPanelStatus(page, 'session-a', [sidebarProgressRun()])).toMatchObject({ label: '50%' });
   });
 
   test('C3 labels a finished session Complete in the side panel', async () => {
@@ -525,21 +572,73 @@ describe('dev-flow', () => {
     ])).toMatchObject({ label: 'Complete' });
   });
 
-  test('C4 refreshes the side-panel label as a session moves from Pending to Running to Complete', async () => {
+  test('C1 shows 42% completion instead of Running for an in-progress task', async () => {
     const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
-    const runs = [{ id: 'run-a', branch: 'feature/session-a', ownerSessionId: 'session-a', recovery: { status: 'pending' } }];
+    const run = sidebarProgressRun({
+      setupStatuses: ['done', 'done', 'done', 'pending', 'pending'],
+      testCaseStatus: 'done',
+      implementationStatuses: ['pending'],
+      verificationStatus: 'pending',
+      integrationStatuses: ['pending', 'pending', 'pending'],
+    });
+    const label = sidebarPanelStatus(page, 'session-a', [run]).label;
+
+    expect(label).toBe('42%');
+    expect(label).not.toBe('Running');
+  });
+
+  test('C2 updates displayed completion from 25% to 70% without reverting to Running', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    const run = sidebarProgressRun({
+      setupStatuses: ['done', 'done', 'done', ...Array(11).fill('pending')],
+      testCaseStatus: 'done',
+      implementationStatuses: ['pending'],
+      verificationStatus: 'pending',
+      integrationStatuses: ['pending', 'pending'],
+    });
+    const labels = [sidebarPanelStatus(page, 'session-a', [run]).label];
+
+    for (let index = 3; index < 12; index++) run.tasks![index].status = 'done';
+    labels.push(sidebarPanelStatus(page, 'session-a', [run]).label);
+
+    expect(labels).toEqual(['25%', '70%']);
+    expect(labels).not.toContain('Running');
+  });
+
+  test('C3 shows 100% completion when all task work is complete', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    const run = sidebarProgressRun({
+      setupStatuses: Array(5).fill('done'),
+      planningStatus: 'done',
+      testCaseStatus: 'done',
+      implementationStatuses: ['done'],
+      verificationStatus: 'done',
+      integrationStatuses: Array(3).fill('done'),
+    });
+
+    expect(sidebarPanelStatus(page, 'session-a', [run]).label).toBe('100%');
+  });
+
+  test('C4 refreshes the side-panel label as progress changes while running, preserving other states', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    const run = sidebarProgressRun();
+    run.recovery!.status = 'pending';
+    const runs = [run];
     const labels = [sidebarPanelStatus(page, 'session-a', runs).label];
     const refreshKeys = [sidebarRefreshKey(page, ['session-a'], 'session-a', runs)];
 
-    runs[0].recovery.status = 'running';
+    run.recovery!.status = 'running';
     labels.push(sidebarPanelStatus(page, 'session-a', runs).label);
     refreshKeys.push(sidebarRefreshKey(page, ['session-a'], 'session-a', runs));
-    runs[0].recovery.status = 'completed';
+    run.testCase!.status = 'done';
+    labels.push(sidebarPanelStatus(page, 'session-a', runs).label);
+    refreshKeys.push(sidebarRefreshKey(page, ['session-a'], 'session-a', runs));
+    run.recovery!.status = 'completed';
     labels.push(sidebarPanelStatus(page, 'session-a', runs).label);
     refreshKeys.push(sidebarRefreshKey(page, ['session-a'], 'session-a', runs));
 
-    expect(labels).toEqual(['Pending', 'Running', 'Complete']);
-    expect(new Set(refreshKeys).size).toBe(3);
+    expect(labels).toEqual(['Pending', '50%', '67%', 'Complete']);
+    expect(new Set(refreshKeys).size).toBe(4);
   });
 
   test('C1 turns flow arrows green after their step finishes', async () => {
