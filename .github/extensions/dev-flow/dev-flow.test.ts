@@ -250,7 +250,7 @@ describe('dev-flow', () => {
     expect(implementationAgent.prompt).toContain('Run relevant tests and checks');
     expect(taskPlanningAgent.prompt).toContain('Include test-only tasks and subtasks when requested');
     expect(implementationVerificationResponseSchema.required).toEqual([
-      'status', 'summary', 'commitMessage', 'implementedCases', 'testResults',
+      'status', 'summary', 'question', 'commitMessage', 'implementedCases', 'testResults',
     ]);
     expect(implementationVerificationResponseSchema.properties.testResults.required).toEqual([
       'commands', 'passed', 'failed', 'output',
@@ -436,7 +436,7 @@ describe('dev-flow', () => {
     expect(page).toContain('aria-label="Repository Setup, Task Planning, Test-case Author, Implementation, Integration"');
     expect(page).not.toContain('Test-writer');
     expect(page).toContain("removeButton.textContent = 'X';");
-    expect(page).toContain("if (run.recovery?.status !== 'running')");
+    expect(page).toContain("if (!['running', 'waiting'].includes(run.recovery?.status))");
     expect(page).toContain('X hides live sessions without closing their CLI');
     expect(page).toContain("hideButton.setAttribute('aria-label', 'Hide session: ' + id)");
     expect(page).toContain("fetch('sessions/' + encodeURIComponent(id)");
@@ -1258,7 +1258,63 @@ describe('dev-flow', () => {
     expect(run.implementation.verification.implementedCases).toEqual(['C1']);
   });
 
-  test('keeps test failures in Implementation and blocks integration with failure evidence', async () => {
+  test('repairs a failed verification before integration', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const failureOutput = 'Biome CLI version does not match the repository configuration';
+    const failing = JSON.stringify({
+      status: 'blocked', summary: 'Tool version mismatch', commitMessage: 'feat: add greeting',
+      implementedCases: [], testResults: { commands: ['bun test', 'bun biome check'], passed: 1, failed: 1, output: failureOutput },
+    });
+    const prompts: string[] = [];
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/repair-check'), undefined, {
+        verificationResponses: [failing],
+        onPrompt: (prompt) => { if (prompt.includes('Test-case specification:\n')) prompts.push(prompt); },
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Add greeting support');
+    await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
+    expect(run.recovery.status).toBe('completed');
+    expect(run.implementation.verification.status).toBe('done');
+    expect(run.implementation.verification.output).toContain(failureOutput);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain(failureOutput);
+    expect(prompts[1]).toContain('Diagnose and fix the underlying issues');
+    expect(run.integration.every((task: { status: string }) => ['done', 'skipped'].includes(task.status))).toBe(true);
+  });
+
+  test('retries an incomplete verification result without integrating it', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const incomplete = JSON.stringify({
+      status: 'completed', summary: 'Done', commitMessage: 'feat: add greeting',
+      implementedCases: [], testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
+    });
+    const prompts: string[] = [];
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/repair-result'), undefined, {
+        verificationResponses: [incomplete],
+        onPrompt: (prompt) => { if (prompt.includes('Test-case specification:\n')) prompts.push(prompt); },
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Add greeting support');
+    await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
+    expect(run.recovery.status).toBe('completed');
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain('invalid test verification result');
+    expect(run.implementation.verification.implementedCases).toEqual(['C1']);
+  });
+
+  test('blocks integration with failure evidence after bounded verification repairs', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const failureOutput = 'FAIL C1: expected value X, received value Y';
     const failing = JSON.stringify({
@@ -1271,7 +1327,7 @@ describe('dev-flow', () => {
       createClient: () => fakeClient(Promise.resolve('feature/test-fix'), undefined, {
         onPrompt: (prompt) => prompts.push(prompt),
         onSession: (config) => sessions.push(config),
-        verificationResponses: [failing],
+        verificationResponses: [failing, failing, failing],
       }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
@@ -1280,14 +1336,45 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
 
     const run = workflow.start('Add greeting support');
-    await waitFor(() => run.implementation.verification.status === 'failed');
-    expect(run.recovery.status).toBe('failed');
+    await waitFor(() => run.recovery.status === 'waiting');
+    expect(run.recovery.reason).toContain('C1 remains failing');
     expect(run.implementation.verification.testResults).toMatchObject({ failed: 1, output: failureOutput });
     expect(run.implementation.verification.output).toContain(failureOutput);
+    expect(prompts.filter((prompt) => prompt.includes('Complete the test work'))).toHaveLength(3);
     expect(prompts.find((prompt) => prompt.includes('Complete the test work'))).toContain('fix the production behavior or test and rerun');
     expect(sessions.map((session) => typeof session.agent === 'string' ? session.agent : session.agent?.name))
       .not.toContain('dev-flow-test-writer');
     expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
+  });
+
+  test('asks immediately when verification needs a user decision and resumes with the answer', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    let clients = 0;
+    const prompts: string[] = [];
+    const blocked = JSON.stringify({
+      status: 'blocked', summary: 'The expected behavior is unclear', question: 'Should empty input be rejected?',
+      commitMessage: '', implementedCases: [],
+      testResults: { commands: [], passed: 0, failed: 0, output: 'Cannot verify without the expected behavior.' },
+    });
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      createClient: () => fakeClient(Promise.resolve('feature/ask-verification'), undefined, {
+        verificationResponses: clients++ === 0 ? [blocked] : [],
+        onPrompt: (prompt) => { if (prompt.includes('Test-case specification:\n')) prompts.push(prompt); },
+      }),
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Add greeting support');
+    await waitFor(() => run.recovery.status === 'waiting');
+    expect(prompts).toHaveLength(1);
+    expect(run.recovery.question).toBe('Should empty input be rejected?');
+    expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
+    await workflow.answer(run.id, 'Yes, reject empty input.');
+    await waitFor(() => run.recovery.status === 'completed');
+    expect(prompts[1]).toContain('Answer: Yes, reject empty input.');
+    expect(run.implementation.verification.status).toBe('done');
   });
 
   test('rejects invalid names and shows git failures without completing the task', async () => {
@@ -1301,7 +1388,7 @@ describe('dev-flow', () => {
     });
     cleanup.push(() => workflow.close());
     const invalid = workflow.start('A request');
-    await waitFor(() => invalid.tasks[0].status === 'failed');
+    await waitFor(() => invalid.recovery.status === 'waiting');
     expect(invalid.tasks[0].output).toContain('invalid branch name');
     expect(invalid.tasks[0].finishedAt).toBe(6000);
     expect(invalid.tasks[1].status).toBe('pending');
@@ -1315,7 +1402,7 @@ describe('dev-flow', () => {
     });
     cleanup.push(() => duplicateWorkflow.close());
     const duplicate = duplicateWorkflow.start('A request');
-    await waitFor(() => duplicate.tasks[2].status === 'failed');
+    await waitFor(() => duplicate.recovery.status === 'waiting');
     expect(duplicate.tasks[0].status).toBe('done');
     expect(duplicate.tasks[2].output).toContain('already exists');
     expect(duplicate.implementation.status).toBe('pending');
@@ -1334,13 +1421,13 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
 
     const run = workflow.start('Implement the request');
-    await waitFor(() => run.planning.status === 'failed');
+    await waitFor(() => run.recovery.status === 'waiting');
     expect(run.planning.output).toContain('invalid task list');
     expect(run.implementation.status).toBe('pending');
     expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
   });
 
-  test('persists failed recovery state and completed setup steps across workflow restart', async () => {
+  test('persists a waiting question and completed setup steps across workflow restart', async () => {
     const { directory, root, worktreeDirectory } = await setupRepository();
     const options = {
       createClient: () => fakeClient(Promise.resolve('feature/invalid-plan'), undefined, {
@@ -1355,20 +1442,30 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
     await workflow.ready;
     const run = workflow.start('Implement the request');
-    await waitFor(() => run.recovery.status === 'failed');
+    await waitFor(() => run.recovery.status === 'waiting');
     await workflow.flush();
     await workflow.close();
 
-    const restarted = createTestWorkflow(options);
+    const prompts: string[] = [];
+    const restarted = createTestWorkflow({
+      ...options,
+      createClient: () => fakeClient(Promise.resolve('unused'), undefined, { onPrompt: (prompt) => prompts.push(prompt) }),
+    });
     cleanup.push(() => restarted.close());
     await restarted.ready;
     const restored = restarted.list().find((entry) => entry.id === run.id)!;
-    expect(restored.recovery).toMatchObject({ status: 'failed', currentStepId: 'planning', lastCompletedStepId: 'branch' });
+    expect(restored.recovery).toMatchObject({ status: 'waiting', currentStepId: 'planning', lastCompletedStepId: 'branch' });
+    expect(restored.recovery.reason).toContain('invalid task list');
     expect(restored.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
-    expect(restored.planning.status).toBe('failed');
+    expect(restored.planning.status).toBe('waiting');
     expect(restored.implementation.status).toBe('pending');
     await expect(restarted.resume(run.id)).rejects.toMatchObject({ statusCode: 409 });
     await expect(restarted.retry('missing-run')).rejects.toMatchObject({ statusCode: 404 });
+    await restarted.answer(run.id, 'Use the existing conventions.');
+    await waitFor(() => restored.recovery.status === 'completed');
+    expect(prompts.find((prompt) => prompt.includes('Define an ordered, request-specific list')))
+      .toContain('Answer: Use the existing conventions.');
+    expect(prompts.some((prompt) => prompt.includes('Generate one short git branch name'))).toBe(false);
   });
 
   test('persists an intentional stop at the last completed setup step', async () => {
@@ -1453,7 +1550,7 @@ describe('dev-flow', () => {
     expect(restarted.list()[0].implementation.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'stopped', 'pending']);
   });
 
-  test('retries a failed step once and rejects repeated recovery requests', async () => {
+  test('continues a waiting step once and rejects repeated answers', async () => {
     const { directory, root, worktreeDirectory } = await setupRepository();
     let clientCount = 0;
     let finishPlanning!: (value: string) => void;
@@ -1489,11 +1586,11 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
     await workflow.ready;
     const run = workflow.start('Retry task planning');
-    await waitFor(() => run.recovery.status === 'failed');
+    await waitFor(() => run.recovery.status === 'waiting');
 
-    const retry = workflow.retry(run.id);
+    const retry = workflow.answer(run.id, 'Use the existing project conventions.');
     await retryPromptStarted;
-    await expect(workflow.retry(run.id)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(workflow.answer(run.id, 'Another answer')).rejects.toMatchObject({ statusCode: 409 });
     await workflow.close();
     finishPlanning('{"tasks":["Implement retry support"]}');
     await retry;
@@ -1592,11 +1689,94 @@ describe('dev-flow', () => {
     await waitFor(() => run.implementation.status === 'running');
     expect(run.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
     expect(() => workflow.start('Another request')).toThrow('already running');
-    finish('{"status":"blocked","summary":"Missing requirement","commitMessage":""}');
-    await waitFor(() => run.implementation.status === 'failed');
+    finish('{"status":"blocked","summary":"Missing requirement","question":"Which format should be used?","commitMessage":""}');
+    await waitFor(() => run.recovery.status === 'waiting');
     expect(run.implementation.output).toContain('Missing requirement');
-    expect(run.implementation.tasks[0].status).toBe('failed');
+    expect(run.recovery.question).toBe('Which format should be used?');
+    expect(run.implementation.tasks[0].status).toBe('waiting');
     expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
+  });
+
+  test('accepts a clarification and continues the queued flow before starting the next one', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    let clients = 0;
+    const prompts: string[] = [];
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      createClient: () => {
+        const attempt = clients++;
+        return fakeClient(Promise.resolve(attempt === 0 ? 'feature/ask' : 'feature/next'), undefined, {
+          ...(attempt === 0 ? { implementationResponses: [JSON.stringify({
+            status: 'blocked', summary: 'The format is unspecified', question: 'Which format should be used?', commitMessage: '',
+          })] } : {}),
+          onPrompt: (prompt) => prompts.push(prompt),
+        });
+      },
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const server = createServer(async () => [], 'session-a', workflow);
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    const origin = new URL(url).origin;
+    workflow.enqueue('Implement the first request');
+    workflow.enqueue('Implement the second request');
+    await waitFor(() => workflow.listQueue()[0].status === 'waiting');
+    const run = workflow.list().find((entry) => entry.recovery.status === 'waiting')!;
+    expect(run.recovery.question).toBe('Which format should be used?');
+    expect(workflow.listQueue()[1].status).toBe('pending');
+    expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
+
+    const send = (answer: string, requestOrigin = origin) => fetch(`${url}runs/${run.id}/answer`, {
+      method: 'POST', headers: { Origin: requestOrigin, 'Content-Type': 'application/json' }, body: JSON.stringify({ answer }),
+    });
+    expect((await send('JSON', 'http://example.com')).status).toBe(403);
+    expect((await send('   ')).status).toBe(400);
+    expect((await send('Use JSON.')).status).toBe(200);
+    expect((await send('Use XML.')).status).toBe(409);
+    await waitFor(() => workflow.listQueue().every((item) => item.status === 'done'));
+    const continuedPrompt = prompts.find((prompt) => prompt.includes('Answer: Use JSON.'));
+    expect(continuedPrompt).toContain('Obstacle: Implementation blocked: The format is unspecified');
+    expect(run.recovery.status).toBe('completed');
+    expect(run.recovery.clarifications[0].answer).toBe('Use JSON.');
+  });
+
+  test('only the owning live session can answer a waiting flow', async () => {
+    const { directory, root, worktreeDirectory } = await setupRepository();
+    const recoveryDirectory = join(root, 'recovery');
+    let ownerActive = true;
+    const owner = createTestWorkflow({
+      ownerSessionId: 'owner',
+      worktreeDirectory,
+      recoveryDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/owner'), Promise.resolve(JSON.stringify({
+        status: 'blocked', summary: 'Missing format', question: 'Which format?', commitMessage: '',
+      }))),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => owner.close());
+    const run = owner.start('Implement the request');
+    await waitFor(() => run.recovery.status === 'waiting');
+    await owner.flush();
+    const other = createTestWorkflow({
+      ownerSessionId: 'other',
+      worktreeDirectory,
+      recoveryDirectory,
+      createClient: () => fakeClient(Promise.resolve('unused')),
+      getWorkingDirectory: async () => directory,
+      isSessionActive: async (id: string) => id === 'owner' && ownerActive,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => other.close());
+    await other.ready;
+    await expect(other.answer(run.id, 'JSON')).rejects.toMatchObject({ statusCode: 409 });
+    await owner.close();
+    ownerActive = false;
+    const resumed = await other.answer(run.id, 'JSON');
+    await waitFor(() => resumed.recovery.status === 'completed');
+    expect(resumed.recovery.clarifications[0].answer).toBe('JSON');
   });
 
   test('rejects a dirty checkout without creating a branch', async () => {
@@ -1611,7 +1791,7 @@ describe('dev-flow', () => {
     });
     cleanup.push(() => workflow.close());
     const run = workflow.start('Implement a change');
-    await waitFor(() => run.tasks[0].status === 'failed');
+    await waitFor(() => run.recovery.status === 'waiting');
     expect(run.tasks[0].output).toContain('checkout must be clean');
     expect(clients).toBe(1);
     expect(await readFile(join(directory, 'personal.txt'), 'utf8')).toBe('existing work');
@@ -1678,9 +1858,9 @@ describe('dev-flow', () => {
     });
     cleanup.push(() => workflow.close());
     const run = workflow.start('Create a greeting');
-    await waitFor(() => run.integration[4].status === 'failed');
+    await waitFor(() => run.recovery.status === 'waiting');
     expect(run.integration.map((task: { status: string }) => task.status))
-      .toEqual(['done', 'done', 'done', 'done', 'failed', 'pending']);
+      .toEqual(['done', 'done', 'done', 'done', 'waiting', 'pending']);
     expect(ghCalls.map((args) => args.slice(0, 2))).toEqual([['pr', 'create'], ['pr', 'checks']]);
     expect(run.integration[4].output).toContain('checks failed');
   });
@@ -1764,7 +1944,7 @@ describe('dev-flow', () => {
       .toContain('Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>');
   });
 
-  test('retries a failed integration step without repeating completed integration work', async () => {
+  test('continues an integration step without repeating completed integration work', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     let pushAttempts = 0;
     let commits = 0;
@@ -1784,10 +1964,10 @@ describe('dev-flow', () => {
     });
     cleanup.push(() => workflow.close());
     const run = workflow.start('Retry integration');
-    await waitFor(() => run.recovery.status === 'failed');
-    expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'failed', 'pending', 'pending', 'pending']);
+    await waitFor(() => run.recovery.status === 'waiting');
+    expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'waiting', 'pending', 'pending', 'pending']);
 
-    await workflow.retry(run.id);
+    await workflow.answer(run.id, 'The push issue is resolved.');
     await waitFor(() => run.recovery.status === 'completed');
     expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
     expect(pushAttempts).toBe(2);
@@ -1809,8 +1989,8 @@ describe('dev-flow', () => {
     });
     cleanup.push(() => workflow.close());
     const run = workflow.start('Create a greeting');
-    await waitFor(() => run.integration[2].status === 'failed');
-    expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'failed', 'pending', 'pending', 'pending']);
+    await waitFor(() => run.recovery.status === 'waiting');
+    expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'waiting', 'pending', 'pending', 'pending']);
     expect(run.integration[2].output).toContain('push denied');
     await expect(git('git', ['--git-dir', remote, 'rev-parse', '--verify', 'refs/heads/feature/push-fails'])).rejects.toThrow();
   });

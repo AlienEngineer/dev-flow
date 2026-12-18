@@ -222,6 +222,6 @@ export async function integrate({ run, git, gh, initialHead, sourceDirectory, so
     current.finishedAt = now();
     current.status = isClosed() ? 'stopped' : 'failed';
     current.output += `\nError: ${error.message}\n`;
-    await onStepFailure(current);
+    await onStepFailure(current, error);
   }
 }
