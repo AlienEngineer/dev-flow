@@ -495,7 +495,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             for (let attempt = 1; attempt <= verificationAttempts; attempt++) {
               if (closed) throw new Error('Dev Flow is shutting down.');
               const verificationResponse = await implementationSession.sendAndWait({
-                prompt: `Complete the test work for this request in ${worktree} on branch ${run.branch}. Implement a focused automated test for each supplied behavior case, preserving each case ID and expected outcome unless a later user clarification changes that outcome. Run the relevant tests and checks. If any check fails, fix the production behavior or test and rerun it; also resolve configuration, dependency, or tool version issues where permitted, following repository instructions and lockfiles. Investigate and repair the reported problem rather than merely repeating the failed command. Do not report success while failures remain. If blocked, explain the obstacle in summary and ask a specific question that would unblock the work in question; never request secrets. Otherwise set question to an empty string. Return every supplied case ID in order, the exact test and check commands, pass/fail counts, and complete useful output. If no behavior cases were supplied, still run the relevant existing tests and report the results. Return status "completed" only when every supplied case is implemented, all relevant checks pass, and at least one test passes with zero failures.${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nOriginal request:\n${prompt}${previousFailure}\n\nTest-case specification:\n${JSON.stringify({ testCases }, null, 2)}`,
+                prompt: `Complete the test work for this request in ${worktree} on branch ${run.branch}. Implement a focused automated test for each supplied behavior case, preserving each case ID and expected outcome unless a later user clarification changes that outcome. Run the relevant tests and checks. If any check fails, fix the production behavior or test and rerun it; also resolve configuration, dependency, or tool version issues where permitted, following repository instructions and lockfiles. Investigate and repair the reported problem rather than merely repeating the failed command. Do not report success while failures remain. If blocked, explain the obstacle in summary and ask a specific question that would unblock the work in question; never request secrets. Otherwise set question to an empty string. Return every supplied case ID in order, the exact test and check commands, pass/fail counts, and complete useful output. If no behavior cases were supplied, still run the relevant existing tests and report the results. Return status "completed" only when every supplied case is implemented, all relevant checks pass, and at least one test passes when behavior cases were supplied.${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nOriginal request:\n${prompt}${previousFailure}\n\nTest-case specification:\n${JSON.stringify({ testCases }, null, 2)}`,
                 responseSchema: implementationVerificationResponseSchema,
               }, 1200000);
               if (closed) throw new Error('Dev Flow is shutting down.');
@@ -522,7 +522,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
                 }
                 verification.implementedCases = result.implementedCases;
                 verification.testResults = testResults;
-                if (result.status !== 'completed' || testResults.failed > 0 || testResults.passed < 1) {
+                if (result.status !== 'completed' || testResults.failed > 0 || (caseIds.length > 0 && testResults.passed < 1)) {
                   throw Object.assign(new Error(`Implementation could not complete test verification: ${result.summary}\n${testResults.output}`), {
                     question: result.question,
                     reason: `Verification blocked: ${result.summary}`,
@@ -624,7 +624,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             run.recovery.reason = error.message;
             run.recovery.question = typeof error.question === 'string' ? error.question.trim() : '';
           },
-          resolveConflicts: async (conflicts) => {
+          resolveConflicts: async (conflicts, previousFailure) => {
             current = run.implementation;
             if (typeof current.startedAt === 'number' && typeof current.finishedAt === 'number') {
               current.elapsedMs = (current.elapsedMs ?? 0) + current.finishedAt - current.startedAt;
@@ -634,7 +634,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             current.status = 'running';
             current.output += '\nResolving merge conflicts.\n';
             try {
-              await implementConflicts(conflicts);
+              await implementConflicts(conflicts, previousFailure);
               current.finishedAt = now();
               current.status = 'done';
             } catch (error) {
@@ -654,10 +654,10 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         await persistRun(run);
       }
 
-      async function implementConflicts(conflicts) {
+      async function implementConflicts(conflicts, previousFailure = '') {
         if (!implementationSession) throw new Error('The implementation session is unavailable for conflict resolution.');
         const resolution = await implementationSession.sendAndWait({
-          prompt: `Resolve the merge conflicts in ${worktree} on branch ${run.branch}. Only modify these paths: ${JSON.stringify(conflicts)}. Do not stage or commit changes. Preserve the intent of the original request. If blocked, explain the obstacle in summary and ask a specific question that would unblock the work in question; never request secrets. Otherwise set question to an empty string.${instructions.integration ? `\n\nProject-specific integration instructions:\n${instructions.integration}` : ''}\n\n${prompt}`,
+          prompt: `Resolve the merge conflicts in ${worktree} on branch ${run.branch}. Only modify these paths: ${JSON.stringify(conflicts)}. Do not stage or commit changes. Preserve the intent of the original request. If blocked, explain the obstacle in summary and ask a specific question that would unblock the work in question; never request secrets. Otherwise set question to an empty string.${instructions.integration ? `\n\nProject-specific integration instructions:\n${instructions.integration}` : ''}${previousFailure ? `\n\nThe previous conflict-resolution attempt did not resolve the conflicts. Diagnose and fix this specific problem before returning:\n${previousFailure}` : ''}\n\n${prompt}`,
           responseSchema: {
             type: 'object',
             properties: {

@@ -1195,6 +1195,34 @@ describe('dev-flow', () => {
     expect(run.implementation.verification.testResults.commands).toEqual(['bun test']);
   });
 
+  test('completes verification when no cases or runnable tests exist', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    const workflow = createTestWorkflow({
+      createClient: () => fakeClient(Promise.resolve('feature/no-tests'), undefined, {
+        testCases: Promise.resolve('{"testCases":[]}'),
+        verificationResponses: [JSON.stringify({
+          status: 'completed',
+          summary: 'No behavior cases or runnable tests were found; relevant checks passed',
+          question: '',
+          commitMessage: 'feat: add greeting',
+          implementedCases: [],
+          testResults: { commands: ['bun test'], passed: 0, failed: 0, output: 'No tests found' },
+        })],
+      }),
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Update a repository without tests');
+    await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
+
+    expect(run.recovery.status).toBe('completed');
+    expect(run.implementation.verification.status).toBe('done');
+    expect(run.implementation.verification.testResults).toMatchObject({ passed: 0, failed: 0 });
+  });
+
   test('C1 records the authored behavior case as implemented by Implementation', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const testCase = { id: 'C1', behavior: 'Save a draft', inputs: 'Save a draft', expectedOutcome: 'The draft is saved' };
@@ -1915,7 +1943,7 @@ describe('dev-flow', () => {
         onConflict: async (worktree) => {
           conflictsRequested++;
           await conflictGate;
-          await writeFile(join(worktree, 'shared.txt'), 'resolved\n');
+          if (conflictsRequested > 1) await writeFile(join(worktree, 'shared.txt'), 'resolved\n');
         },
       }),
       getWorkingDirectory: async () => directory,
@@ -1938,7 +1966,9 @@ describe('dev-flow', () => {
     expect(run.integration[2].status).toBe('pending');
     resolveConflict();
     await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+    expect(conflictsRequested).toBe(2);
     expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
+    expect(conflictPrompts.at(-1)).toContain('The previous conflict-resolution attempt did not resolve the conflicts');
     expect((await git('git', ['--git-dir', remote, 'show', 'refs/heads/feature/conflict:shared.txt'])).stdout).toBe('resolved\n');
     expect((await git('git', ['log', '-1', '--format=%B'], { cwd: run.cwd })).stdout)
       .toContain('Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>');

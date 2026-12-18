@@ -1,5 +1,6 @@
 const trailer = 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>';
 const paths = (output) => output.split('\0').filter(Boolean);
+const conflictResolutionAttempts = 3;
 
 export async function integrate({ run, git, gh, initialHead, sourceDirectory, sourceIsBare = false, commitMessage, resolveConflicts, now, isClosed, onStepStart = async () => {}, onStepComplete = async () => {}, onStepFailure = async () => {} }) {
   const [commit, merge, push, createPr, mergePr, pullMain] = run.integration;
@@ -38,26 +39,48 @@ export async function integrate({ run, git, gh, initialHead, sourceDirectory, so
 
   async function finishMerge(mergeStart, mergeTarget, conflicts, stagedBefore) {
     if (conflicts.length) {
-      await resolveConflicts(conflicts);
-      if ((await git(worktree, ['branch', '--show-current'], merge)).trim() !== run.branch ||
-          (await git(worktree, ['rev-parse', 'HEAD'], merge)).trim() !== mergeStart ||
-          (await git(worktree, ['rev-parse', '--verify', 'MERGE_HEAD'], merge)).trim() !== mergeTarget) {
-        throw new Error('Conflict resolution changed the branch or merge state.');
+      let previousFailure = '';
+      for (let attempt = 1; attempt <= conflictResolutionAttempts; attempt++) {
+        try {
+          await resolveConflicts(conflicts, previousFailure);
+          if ((await git(worktree, ['branch', '--show-current'], merge)).trim() !== run.branch ||
+              (await git(worktree, ['rev-parse', 'HEAD'], merge)).trim() !== mergeStart ||
+              (await git(worktree, ['rev-parse', '--verify', 'MERGE_HEAD'], merge)).trim() !== mergeTarget) {
+            throw new Error('Conflict resolution changed the branch or merge state.');
+          }
+          const unstaged = paths(await git(worktree, ['diff', '--name-only', '-z'], merge));
+          const untracked = paths(await git(worktree, ['ls-files', '--others', '--exclude-standard', '-z'], merge));
+          const staged = paths(await git(worktree, ['diff', '--cached', '--name-only', '-z'], merge));
+          if ([...unstaged, ...untracked].some((path) => !conflicts.includes(path)) ||
+              staged.some((path) => !stagedBefore.has(path) && !conflicts.includes(path))) {
+            throw new Error('Conflict resolution changed unrelated files.');
+          }
+          const markers = await conflictMarkers(conflicts);
+          if (markers) throw new Error(`Unresolved conflict markers remain:\n${markers}`);
+          await git(worktree, ['add', '--', ...conflicts], merge);
+          await git(worktree, ['diff', '--cached', '--check'], merge);
+          break;
+        } catch (error) {
+          if (isClosed() || error.question || attempt === conflictResolutionAttempts) throw error;
+          previousFailure = `Conflict resolution attempt ${attempt} failed: ${error.message}`;
+        }
       }
-      const unstaged = paths(await git(worktree, ['diff', '--name-only', '-z'], merge));
-      const untracked = paths(await git(worktree, ['ls-files', '--others', '--exclude-standard', '-z'], merge));
-      const staged = paths(await git(worktree, ['diff', '--cached', '--name-only', '-z'], merge));
-      if ([...unstaged, ...untracked].some((path) => !conflicts.includes(path)) ||
-          staged.some((path) => !stagedBefore.has(path) && !conflicts.includes(path))) {
-        throw new Error('Conflict resolution changed unrelated files.');
-      }
-      await git(worktree, ['add', '--', ...conflicts], merge);
     }
     if (await git(worktree, ['diff', '--name-only', '--diff-filter=U', '-z'], merge)) {
       throw new Error('Unresolved merge conflicts remain.');
     }
-    await git(worktree, ['diff', '--cached', '--check'], merge);
     await git(worktree, ['-c', 'core.editor=true', 'merge', '--continue'], merge);
+  }
+
+  async function conflictMarkers(conflicts) {
+    try {
+      return await git(worktree, [
+        'grep', '--no-index', '-n', '-E', '^(<{7}|={7}|>{7})( |$)', '--', ...conflicts,
+      ], merge);
+    } catch (error) {
+      if (error.code === 1) return '';
+      throw error;
+    }
   }
 
   try {
