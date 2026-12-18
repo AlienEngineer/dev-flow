@@ -22,7 +22,15 @@ const session = await joinSession({
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       handler: async () => {
         const registry = await registryReady;
-        if (!server) server = createServer(() => registry.list(), session.sessionId, workflow, () => registry.listRuns(), undefined, (id) => registry.hide(id));
+        if (!server) server = createServer(
+          () => registry.list(),
+          session.sessionId,
+          workflow,
+          () => registry.listRuns(),
+          undefined,
+          (id) => registry.hide(id),
+          () => registry.listActive(),
+        );
         const url = await openDevFlow(server);
         return JSON.stringify({ url });
       },

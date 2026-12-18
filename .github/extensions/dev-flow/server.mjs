@@ -5,7 +5,7 @@ import { updateDevFlow } from './update.mjs';
 
 const html = await readFile(new URL('./view.html', import.meta.url), 'utf8');
 
-export function createServer(listSessions, currentSession, workflow, listSharedRuns = async () => [], update = updateDevFlow, hideSession) {
+export function createServer(listSessions, currentSession, workflow, listSharedRuns = async () => [], update = updateDevFlow, hideSession, listActiveSessions = listSessions) {
   const token = randomBytes(24).toString('hex');
   const base = `/${token}/`;
   let server;
@@ -213,7 +213,8 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
         } else if (request.url === `${base}sessions`) {
           try {
             const sessions = await listSessions();
-            response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ sessions, currentSession }));
+            const activeSessions = await listActiveSessions();
+            response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ sessions, activeSessions, currentSession }));
           } catch (error) {
             response.writeHead(500, { 'Content-Type': 'application/json' })
               .end(JSON.stringify({ error: `Could not read sessions: ${error.message}` }));

@@ -73,6 +73,9 @@ export async function registerSession(directory, sessionId, onError) {
     async list() {
       return [...new Set((await entries()).filter((entry) => !entry.hidden).map((entry) => entry.value.sessionId))].sort();
     },
+    async listActive() {
+      return [...new Set((await entries()).map(({ value }) => value.sessionId))].sort();
+    },
     async isActive(id) {
       return (await entries()).some((entry) => entry.value.sessionId === id);
     },

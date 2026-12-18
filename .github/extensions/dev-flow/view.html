@@ -192,6 +192,7 @@
             <button id="clarification-submit" type="submit">Answer and continue</button>
             <p id="clarification-status" role="status" aria-live="polite"></p>
           </form>
+          <p id="question-owner-notice" class="hint" role="status" aria-live="polite" hidden></p>
         </dialog>
         <div id="recovery-controls" class="recovery-controls" hidden>
           <button id="recovery-button" type="button"></button>
@@ -337,6 +338,7 @@
     const recoveryStatus = document.getElementById('recovery-status');
     const questionDialog = document.getElementById('question-dialog');
     const clarification = document.getElementById('clarification');
+    const questionOwnerNotice = document.getElementById('question-owner-notice');
     const clarificationReason = document.getElementById('clarification-reason');
     const clarificationQuestion = document.getElementById('clarification-question');
     const clarificationOptions = document.getElementById('clarification-options');
@@ -422,6 +424,7 @@
     let selectedTask;
     let recoveryMessageRunId;
     let currentSessionId;
+    let activeSessionIds = new Set();
     let runs = [];
     const removedRunIds = new Set();
     let removeError;
@@ -479,6 +482,7 @@
         if (!runResponse.ok) throw new Error(`HTTP ${runResponse.status}`);
         const runData = await runResponse.json();
         currentSessionId = data.currentSession;
+        activeSessionIds = new Set(Array.isArray(data.activeSessions) ? data.activeSessions : data.sessions);
         const previousRunIds = new Set(runs.map((run) => run.id));
         runs = runData.runs.filter((run) => !removedRunIds.has(run.id));
         const failedRunIds = new Set();
@@ -807,6 +811,9 @@
         clarificationOptionList.append(label);
       });
     }
+    function canAnswerRun(run, currentSessionId, activeSessionIds) {
+      return run.ownerSessionId === currentSessionId || !activeSessionIds.has(run.ownerSessionId);
+    }
     function updateClarificationAnswer() {
       const selectedOption = clarificationOptionList.querySelector('input[name="clarification-option"]:checked')?.value;
       const showOtherAnswer = !clarificationOptions.hidden && selectedOption === 'Other';
@@ -818,15 +825,21 @@
     function renderSelection() {
       const run = runs.find((entry) => entry.id === selectedRun);
       const waitingForAnswer = run?.recovery?.status === 'waiting';
+      const answerInThisSession = waitingForAnswer && canAnswerRun(run, currentSessionId, activeSessionIds);
+      const waitingInAnotherSession = waitingForAnswer && !answerInThisSession;
       const options = Array.isArray(run?.recovery?.options) ? run.recovery.options : [];
-      const questionKey = waitingForAnswer ? JSON.stringify([run.id, run.recovery.question, options]) : '';
+      const questionKey = answerInThisSession ? JSON.stringify([run.id, run.recovery.question, options]) : '';
       if (questionKey !== clarificationQuestionKey) {
         clarificationQuestionKey = questionKey;
         clarificationAnswer.value = '';
         clarificationStatus.textContent = '';
         renderClarificationOptions(options);
       }
-      clarification.hidden = !waitingForAnswer;
+      clarification.hidden = !answerInThisSession;
+      questionOwnerNotice.hidden = !waitingInAnotherSession;
+      questionOwnerNotice.textContent = waitingInAnotherSession
+        ? `This flow is waiting for input in session ${run.ownerSessionId}. Open Dev Flow in that session to answer.`
+        : '';
       clarificationOptions.hidden = options.length === 0;
       updateClarificationAnswer();
       clarificationReason.textContent = (run?.recovery?.reason || '').slice(-4000);
@@ -901,7 +914,9 @@
         : status === 'running' ? 'Development flow in progress' : 'Development flow pending';
       const blocked = currentTasks.find((entry) => entry.status === 'blocked');
       const waiting = currentTasks.find((entry) => entry.status === 'waiting');
-      progressDetail.textContent = waiting ? `${waiting.label} needs clarification. Answer the open question to continue.`
+      progressDetail.textContent = waitingInAnotherSession
+        ? `${waiting.label} is waiting for input in session ${run.ownerSessionId}. Open Dev Flow in that session to answer.`
+        : waiting ? `${waiting.label} needs clarification. Answer the open question to continue.`
         : blocked ? `${blocked.label} is blocked. Select the task to view its output.`
         : failed ? `${failed.label} failed. Select the task to view its output.`
         : running ? `${running.label} is running.`
@@ -928,6 +943,10 @@
       event.preventDefault();
       const run = runs.find((entry) => entry.id === selectedRun);
       if (!run || run.recovery?.status !== 'waiting') return;
+      if (!canAnswerRun(run, currentSessionId, activeSessionIds)) {
+        clarificationStatus.textContent = `Answer this question in the dashboard of session ${run.ownerSessionId}.`;
+        return;
+      }
       const selectedOption = clarificationOptionList.querySelector('input[name="clarification-option"]:checked')?.value;
       const answer = clarificationOptions.hidden
         ? clarificationAnswer.value
