@@ -13,7 +13,7 @@ import { createQueueTool } from './queue-tool.mjs';
 import { integrate } from './integration-agent.mjs';
 import { createProjectInstructions } from './project-instructions.mjs';
 import { testCaseAgent, testCaseResponseSchema } from './test-case-agent.mjs';
-import { implementationAgent } from './implementation-agent.mjs';
+import { implementationAgent, userQuestionGuidance } from './implementation-agent.mjs';
 import { taskPlanningAgent } from './task-planning-agent.mjs';
 import { updateDevFlow } from './update.mjs';
 
@@ -55,6 +55,28 @@ async function setupRepository() {
   await git('git', ['remote', 'add', 'origin', remote], { cwd: directory });
   await git('git', ['push', '-u', 'origin', 'main'], { cwd: directory });
   return { directory, remote, root, worktreeDirectory };
+}
+
+async function startOptionQuestion(options: string[]) {
+  const { directory, worktreeDirectory } = await setupRepository();
+  const blocked = JSON.stringify({
+    status: 'blocked', summary: 'Missing format', question: 'Which format?', options, commitMessage: '',
+  });
+  const completed = JSON.stringify({ status: 'completed', summary: 'Done', question: '', commitMessage: 'feat: add greeting' });
+  const prompts: string[] = [];
+  let requests = 0;
+  const workflow = createTestWorkflow({
+    worktreeDirectory,
+    getWorkingDirectory: async () => directory,
+    createClient: () => fakeClient(Promise.resolve('feature/options-question'), Promise.resolve(requests++ === 0 ? blocked : completed), {
+      onPrompt: (prompt) => prompts.push(prompt),
+    }),
+    onError: (error: Error) => { throw error; },
+  });
+  cleanup.push(() => workflow.close());
+  const run = workflow.start('Implement the request');
+  await waitFor(() => run.recovery.status === 'waiting');
+  return { workflow, run, prompts };
 }
 
 async function setupBareRepository() {
@@ -299,7 +321,14 @@ describe('dev-flow', () => {
     expect(implementationAgent.prompt).toContain('Use the Test-case Author\'s behavior specification');
     expect(implementationAgent.prompt).toContain('Create or update tests');
     expect(implementationAgent.prompt).toContain('Run relevant tests and checks');
+    expect(implementationAgent.prompt).toContain(userQuestionGuidance);
+    expect(userQuestionGuidance).toContain('multiple concise, relevant answer options');
+    expect(userQuestionGuidance).toContain('\"Other\" option');
+    expect(userQuestionGuidance).toContain('invites a free-text answer');
     expect(taskPlanningAgent.prompt).toContain('Include test-only tasks and subtasks when requested');
+    expect(implementationVerificationResponseSchema.properties.options).toEqual({
+      type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1,
+    });
     expect(implementationVerificationResponseSchema.required).toEqual([
       'status', 'summary', 'question', 'commitMessage', 'implementedCases', 'testResults',
     ]);
@@ -482,6 +511,14 @@ describe('dev-flow', () => {
     expect(clientScript).toBeDefined();
     expect(() => new Function(clientScript!)).not.toThrow();
     expect(page).toContain('<dialog id="failure-dialog" aria-labelledby="failure-title" aria-describedby="failure-what failure-next">');
+    expect(page).toContain('<dialog id="question-dialog" aria-labelledby="question-title"');
+    expect(page).toContain('<fieldset id="clarification-options" aria-labelledby="clarification-question" hidden>');
+    expect(page).toContain('questionDialog.showModal()');
+    expect(page).toContain("input.type = 'radio'");
+    expect(page).toContain('Other (please specify)');
+    expect(page).toContain('{ selectedOption, otherText: clarificationAnswer.value }');
+    expect(page).toContain('body: JSON.stringify({ answer })');
+    expect(page).toContain('? clarificationAnswer.value');
     expect(page).toContain('showFailurePrompt({');
     expect(page).toContain('Retry failed flow to retry from the failed step.');
     expect(page).toContain('aria-label="Repository Setup, Task Planning, Test-case Author, Implementation, Integration"');
@@ -555,6 +592,122 @@ describe('dev-flow', () => {
     expect(await sessions.json()).toEqual({ sessions: ['session-a'], currentSession: 'session-a' });
     expect((await fetch(new URL('/', url))).status).toBe(404);
     expect((await fetch(url, { method: 'POST' })).status).toBe(405);
+  });
+
+  test('C1 presents multiple selectable answers and an Other option', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    const renderOptionsSource = page.match(/function renderClarificationOptions\(options\) \{[\s\S]*?\n    \}/)?.[0];
+    const updateAnswerSource = page.match(/function updateClarificationAnswer\(\) \{[\s\S]*?\n    \}/)?.[0];
+    const submitSource = page.match(/clarification\.addEventListener\('submit', async \(event\) => \{[\s\S]*?\n    \}\);/)?.[0];
+    expect(renderOptionsSource).toBeDefined();
+    expect(updateAnswerSource).toBeDefined();
+    expect(submitSource).toBeDefined();
+
+    class FakeElement {
+      children: FakeElement[] = [];
+      textContent = '';
+      type = '';
+      name = '';
+      value = '';
+      required = false;
+      checked = false;
+      hidden = false;
+      disabled = false;
+      selectedOption: FakeElement | null = null;
+      submitHandler?: (event: { preventDefault(): void }) => Promise<void>;
+
+      constructor(readonly tagName: string) {}
+      append(...children: FakeElement[]) { this.children.push(...children); }
+      replaceChildren() { this.children = []; this.selectedOption = null; }
+      querySelector(_selector: string) { return this.selectedOption; }
+      addEventListener(_event: string, handler: (event: { preventDefault(): void }) => Promise<void>) {
+        this.submitHandler = handler;
+      }
+    }
+
+    const optionList = new FakeElement('div');
+    const optionsFieldset = new FakeElement('fieldset');
+    const answerContainer = new FakeElement('div');
+    const answerLabel = new FakeElement('label');
+    const answerInput = new FakeElement('textarea');
+    const renderLogic = new Function(
+      'document', 'clarificationOptionList', 'clarificationOptions', 'clarificationAnswerContainer',
+      'clarificationAnswerLabel', 'clarificationAnswer',
+      renderOptionsSource + '\n' + updateAnswerSource + '\nreturn { renderClarificationOptions, updateClarificationAnswer };',
+    )({ createElement: (tag: string) => new FakeElement(tag) }, optionList, optionsFieldset, answerContainer, answerLabel, answerInput) as {
+      renderClarificationOptions: (options: string[]) => void;
+      updateClarificationAnswer: () => void;
+    };
+    renderLogic.renderClarificationOptions(['JSON', 'YAML', 'Other']);
+    const displayedOptions = optionList.children.map((label) => label.children[1].textContent);
+    expect(displayedOptions.slice(0, -1)).toEqual(['JSON', 'YAML']);
+    expect(new Set(displayedOptions.slice(0, -1)).size).toBeGreaterThanOrEqual(2);
+    expect(displayedOptions.at(-1)).toBe('Other');
+    const radios = optionList.children.map((label) => label.children[0]);
+    expect(radios.map((radio) => [radio.type, radio.value])).toEqual([['radio', 'JSON'], ['radio', 'YAML'], ['radio', 'Other']]);
+    optionsFieldset.hidden = false;
+    renderLogic.updateClarificationAnswer();
+    expect(answerContainer.hidden).toBe(true);
+    radios[0].checked = true;
+    optionList.selectedOption = radios[0];
+    renderLogic.updateClarificationAnswer();
+    expect(answerContainer.hidden).toBe(true);
+    radios[0].checked = false;
+    radios[2].checked = true;
+    optionList.selectedOption = radios[2];
+    renderLogic.updateClarificationAnswer();
+    expect(answerContainer.hidden).toBe(false);
+    expect(answerInput.required).toBe(true);
+    expect(answerLabel.textContent).toBe('Other (please specify)');
+    optionsFieldset.hidden = true;
+    renderLogic.updateClarificationAnswer();
+    expect(answerContainer.hidden).toBe(false);
+    expect(answerInput.required).toBe(true);
+    expect(answerLabel.textContent).toBe('Your answer');
+
+    async function submitAnswer(optionsEnabled: boolean, selectedOption: string | undefined, text: string) {
+      const form = new FakeElement('form');
+      const run = { id: 'run-1', recovery: { status: 'waiting', options: optionsEnabled ? ['JSON', 'Other'] : undefined } };
+      const choiceList = new FakeElement('div');
+      choiceList.selectedOption = selectedOption ? Object.assign(new FakeElement('input'), { value: selectedOption }) : null;
+      const fieldset = new FakeElement('fieldset');
+      fieldset.hidden = !optionsEnabled;
+      const input = new FakeElement('textarea');
+      input.value = text;
+      const button = new FakeElement('button');
+      const status = new FakeElement('p');
+      const requests: Array<{ url: string; body: { answer: unknown } }> = [];
+      const fetchMock = async (url: string, request: { body: string }) => {
+        requests.push({ url, body: JSON.parse(request.body) as { answer: unknown } });
+        return { ok: true, json: async () => ({}) };
+      };
+      const registerSubmit = new Function(
+        'clarification', 'runs', 'selectedRun', 'clarificationOptionList', 'clarificationOptions',
+        'clarificationAnswer', 'clarificationSubmit', 'clarificationStatus', 'fetch', 'refresh',
+        submitSource + '; return clarification.submitHandler;',
+      ) as (
+        clarification: FakeElement,
+        runs: Array<typeof run>,
+        selectedRun: string,
+        optionList: FakeElement,
+        options: FakeElement,
+        answer: FakeElement,
+        submit: FakeElement,
+        message: FakeElement,
+        fetcher: typeof fetchMock,
+        refresh: () => Promise<void>,
+      ) => (event: { preventDefault(): void }) => Promise<void>;
+      const handler = registerSubmit(form, [run], run.id, choiceList, fieldset, input, button, status, fetchMock, async () => {});
+      await handler({ preventDefault() {} });
+      expect(requests[0]?.url).toBe('runs/run-1/answer');
+      return requests[0]?.body.answer;
+    }
+
+    expect(await submitAnswer(true, 'JSON', '')).toEqual({ selectedOption: 'JSON' });
+    expect(await submitAnswer(true, 'Other', 'Use the existing configuration.')).toEqual({
+      selectedOption: 'Other', otherText: 'Use the existing configuration.',
+    });
+    expect(await submitAnswer(false, undefined, 'Legacy free-text answer')).toBe('Legacy free-text answer');
   });
 
   test('C1 labels a queued session Pending in the side panel', async () => {
@@ -1498,12 +1651,14 @@ describe('dev-flow', () => {
     const run = workflow.start('Add greeting support');
     await waitFor(() => run.recovery.status === 'waiting');
     expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(userQuestionGuidance);
     expect(run.recovery.question).toContain('Should Copilot try to find a solution, or should it interrupt the flow?');
     expect(run.recovery.question).toContain('Should empty input be rejected?');
     expect(run.integration.every((task: { status: string }) => task.status === 'pending')).toBe(true);
     await workflow.answer(run.id, 'Have Copilot find a solution: reject empty input.');
     await waitFor(() => run.recovery.status === 'completed');
     expect(prompts[1]).toContain("Answer: Please try to find a solution. User's answer: Have Copilot find a solution: reject empty input.");
+    expect(run.recovery.clarifications[0].response).toBeUndefined();
     expect(run.implementation.verification.status).toBe('done');
   });
 
@@ -1801,6 +1956,39 @@ describe('dev-flow', () => {
     expect(resumed.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
     expect(prompts.filter((prompt) => prompt.includes('Current task:\n1.')).length).toBe(1);
     expect(prompts.filter((prompt) => prompt.includes('Current task:\n2.')).length).toBe(1);
+  });
+
+  test('C2 records a suggested answer and continues using that choice', async () => {
+    const { workflow, run, prompts } = await startOptionQuestion(['JSON', 'YAML']);
+    expect(run.recovery.options).toEqual(['JSON', 'YAML', 'Other']);
+    const answered = await workflow.answer(run.id, { selectedOption: 'JSON' });
+    expect(answered.recovery.clarifications[0]).toMatchObject({
+      question: 'Which format?',
+      options: ['JSON', 'YAML', 'Other'],
+      answer: 'Selected option: JSON',
+      response: { selectedOption: 'JSON' },
+    });
+    await waitFor(() => run.recovery.status === 'completed');
+    const continuationPrompt = prompts.find((prompt) => prompt.includes('User clarifications for this flow'));
+    expect(continuationPrompt).toContain('Answer: Selected option: JSON');
+  });
+
+  test('C3 records Other free text and makes it available to Dev Flow', async () => {
+    const { workflow, run, prompts } = await startOptionQuestion(['JSON', 'YAML']);
+    expect(run.recovery.options).toContain('Other');
+    await expect(workflow.answer(run.id, { selectedOption: 'Other', otherText: '  ' })).rejects.toMatchObject({ statusCode: 400 });
+    const answered = await workflow.answer(run.id, {
+      selectedOption: 'Other', otherText: 'Use the existing configuration.',
+    });
+    expect(answered.recovery.clarifications[0]).toMatchObject({
+      question: 'Which format?',
+      options: ['JSON', 'YAML', 'Other'],
+      answer: 'Other: Use the existing configuration.',
+      response: { selectedOption: 'Other', otherText: 'Use the existing configuration.' },
+    });
+    await waitFor(() => run.recovery.status === 'completed');
+    const continuationPrompt = prompts.find((prompt) => prompt.includes('User clarifications for this flow'));
+    expect(continuationPrompt).toContain('Answer: Other: Use the existing configuration.');
   });
 
   test('C1 asks how to handle a blocked implementation and waits for user input', async () => {
@@ -2197,11 +2385,13 @@ describe('dev-flow', () => {
     const implementation = new Promise<string>((resolve) => { finishImplementation = resolve; });
     let conflictAttempts = 0;
     const conflictQuestion = 'Which side should take precedence?';
+    const prompts: string[] = [];
     const workflow = createTestWorkflow({
       worktreeDirectory,
       createClient: () => fakeClient(Promise.resolve('feature/unresolved'), implementation, {
+        onPrompt: (prompt) => prompts.push(prompt),
         conflictResponses: [JSON.stringify({
-          status: 'blocked', summary: 'Conflict markers remain.', question: conflictQuestion, commitMessage: '',
+          status: 'blocked', summary: 'Conflict markers remain.', question: conflictQuestion, options: ['Ours', 'other'], commitMessage: '',
         })],
         onImplement: (worktree) => writeFile(join(worktree, 'shared.txt'), 'ours\n'),
         onConflict: async () => { conflictAttempts++; },
@@ -2223,8 +2413,9 @@ describe('dev-flow', () => {
     expect(run.integration.map((task: { status: string }) => task.status))
       .toEqual(['done', 'waiting', 'pending', 'pending', 'pending', 'pending']);
     expect(run.recovery.status).toBe('waiting');
-    expect(run.recovery.question).toContain('Should Copilot try to find a solution, or should it interrupt the flow?');
-    expect(run.recovery.question).toContain(conflictQuestion);
+    expect(prompts.find((prompt) => prompt.includes('Resolve the merge conflicts'))).toContain(userQuestionGuidance);
+    expect(run.recovery.question).toBe(conflictQuestion);
+    expect(run.recovery.options).toEqual(['Ours', 'Other']);
     expect(conflictAttempts).toBe(1);
     await expect(git('git', ['--git-dir', remote, 'rev-parse', '--verify', 'refs/heads/feature/unresolved']))
       .rejects.toThrow();

@@ -61,6 +61,7 @@ export async function integrate({ run, git, gh, initialHead, sourceDirectory, so
             if (resolution?.status === 'blocked') {
               error.message = `${resolution.summary}\n${error.message}`;
               error.question = resolution.question;
+              error.options = resolution.options;
             }
             throw error;
           }
