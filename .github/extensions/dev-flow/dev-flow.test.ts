@@ -216,6 +216,7 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
   usage?: { inputTokens: number; outputTokens: number };
   planning?: Promise<string>;
   implementationResponses?: string[];
+  conflictResponses?: string[];
   verificationResponses?: string[];
   testCases?: Promise<string>;
   onSession?: (config: { workingDirectory: string; agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }) => void;
@@ -257,13 +258,14 @@ function fakeClient(response: Promise<string>, implementation = Promise.resolve(
             return { data: { content: result } };
           }
           sends++;
-          const result = options.implementationResponses?.[sends - 1] ?? await implementation;
-          if (JSON.parse(result).status === 'completed') {
-            if (sends === 1) {
+          const result = (sends > 1 ? options.conflictResponses?.[sends - 2] : undefined) ??
+            options.implementationResponses?.[sends - 1] ?? await implementation;
+          if (sends === 1) {
+            if (JSON.parse(result).status === 'completed') {
               await (options.onImplement?.(config.workingDirectory) ?? writeFile(join(config.workingDirectory, 'hello.txt'), 'hello\n'));
-            } else {
-              await options.onConflict?.(config.workingDirectory);
             }
+          } else if (options.conflictResponses || JSON.parse(result).status === 'completed') {
+            await options.onConflict?.(config.workingDirectory);
           }
           return { data: { content: result } };
         },
@@ -2022,7 +2024,66 @@ describe('dev-flow', () => {
     expect(await readFile(join(directory, 'hello.txt'), 'utf8')).toBe('hello\n');
   });
 
-  test('asks the implementation agent to resolve conflicts before pushing', async () => {
+  test('C1: continues when a conflict is resolved in the working tree without confirmation', async () => {
+    const { directory, remote, root, worktreeDirectory } = await setupRepository();
+    const contributor = join(root, 'contributor');
+    await git('git', ['clone', remote, contributor]);
+    await git('git', ['config', 'user.name', 'Test'], { cwd: contributor });
+    await git('git', ['config', 'user.email', 'test@example.com'], { cwd: contributor });
+    let finishImplementation!: (value: string) => void;
+    const implementation = new Promise<string>((resolve) => { finishImplementation = resolve; });
+    let markConflictAgentStarted!: () => void;
+    const conflictAgentStarted = new Promise<void>((resolve) => { markConflictAgentStarted = resolve; });
+    let allowConflictAgentToReturn!: () => void;
+    const conflictAgentGate = new Promise<void>((resolve) => { allowConflictAgentToReturn = resolve; });
+    let unresolvedFiles = '';
+    let conflictAttempts = 0;
+    const conflictPrompts: string[] = [];
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/pre-resolved'), implementation, {
+        onPrompt: (prompt) => conflictPrompts.push(prompt),
+        conflictResponses: [JSON.stringify({
+          status: 'blocked', summary: 'The conflict may be resolved.', question: 'Should I continue?', commitMessage: '',
+        })],
+        onImplement: (worktree) => writeFile(join(worktree, 'shared.txt'), 'ours\n'),
+        onConflict: async (worktree) => {
+          conflictAttempts++;
+          unresolvedFiles = (await git('git', ['diff', '--name-only', '--diff-filter=U'], { cwd: worktree })).stdout;
+          markConflictAgentStarted();
+          await conflictAgentGate;
+        },
+      }),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Change shared file');
+    await waitFor(() => run.implementation.status === 'running');
+    await writeFile(join(contributor, 'shared.txt'), 'theirs\n');
+    await git('git', ['add', 'shared.txt'], { cwd: contributor });
+    await git('git', ['commit', '-m', 'Remote change'], { cwd: contributor });
+    await git('git', ['push', 'origin', 'main'], { cwd: contributor });
+    finishImplementation('{"status":"completed","summary":"Done","commitMessage":"feat: change shared file"}');
+    await conflictAgentStarted;
+
+    expect(unresolvedFiles).toContain('shared.txt');
+    await writeFile(join(run.cwd, 'shared.txt'), 'resolved externally\n');
+    allowConflictAgentToReturn();
+    await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+
+    expect(run.integration.map((task: { status: string }) => task.status))
+      .toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
+    expect(run.recovery.status).toBe('completed');
+    expect(run.recovery.question).toBeUndefined();
+    expect(conflictAttempts).toBe(1);
+    expect(conflictPrompts.at(-1)).toContain('never ask the user to confirm that conflicts are resolved');
+    expect((await git('git', ['--git-dir', remote, 'show', 'refs/heads/feature/pre-resolved:shared.txt'])).stdout)
+      .toBe('resolved externally\n');
+  });
+
+  test('C2: resolves a conflict the agent can safely handle', async () => {
     const { directory, remote, root, worktreeDirectory } = await setupRepository();
     const contributor = join(root, 'contributor');
     await git('git', ['clone', remote, contributor]);
@@ -2038,6 +2099,10 @@ describe('dev-flow', () => {
       worktreeDirectory,
       createClient: () => fakeClient(Promise.resolve('feature/conflict'), implementation, {
         onPrompt: (prompt) => conflictPrompts.push(prompt),
+        conflictResponses: [
+          JSON.stringify({ status: 'completed', summary: 'Still resolving', question: '', commitMessage: '' }),
+          JSON.stringify({ status: 'blocked', summary: 'The conflict is resolved in the working tree.', question: 'Is the conflict resolved?', commitMessage: '' }),
+        ],
         onImplement: (worktree) => writeFile(join(worktree, 'shared.txt'), 'ours\n'),
         onConflict: async (worktree) => {
           conflictsRequested++;
@@ -2068,9 +2133,79 @@ describe('dev-flow', () => {
     expect(conflictsRequested).toBe(2);
     expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
     expect(conflictPrompts.at(-1)).toContain('The previous conflict-resolution attempt did not resolve the conflicts');
+    expect(conflictPrompts.at(-1)).toContain('never ask the user to confirm that conflicts are resolved');
+    expect(run.recovery.status).toBe('completed');
+    expect(run.recovery.question).toBeUndefined();
     expect((await git('git', ['--git-dir', remote, 'show', 'refs/heads/feature/conflict:shared.txt'])).stdout).toBe('resolved\n');
     expect((await git('git', ['log', '-1', '--format=%B'], { cwd: run.cwd })).stdout)
       .toContain('Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>');
+  });
+
+  test('C3: explains and blocks conflicts that need an unresolved decision', async () => {
+    const { directory, remote, root, worktreeDirectory } = await setupRepository();
+    const contributor = join(root, 'contributor');
+    await git('git', ['clone', remote, contributor]);
+    await git('git', ['config', 'user.name', 'Test'], { cwd: contributor });
+    await git('git', ['config', 'user.email', 'test@example.com'], { cwd: contributor });
+    let finishImplementation!: (value: string) => void;
+    const implementation = new Promise<string>((resolve) => { finishImplementation = resolve; });
+    let conflictAttempts = 0;
+    const conflictQuestion = 'Which side should take precedence?';
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/unresolved'), implementation, {
+        conflictResponses: [JSON.stringify({
+          status: 'blocked', summary: 'Conflict markers remain.', question: conflictQuestion, commitMessage: '',
+        })],
+        onImplement: (worktree) => writeFile(join(worktree, 'shared.txt'), 'ours\n'),
+        onConflict: async () => { conflictAttempts++; },
+      }),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Change shared file');
+    await waitFor(() => run.implementation.status === 'running');
+    await writeFile(join(contributor, 'shared.txt'), 'theirs\n');
+    await git('git', ['add', 'shared.txt'], { cwd: contributor });
+    await git('git', ['commit', '-m', 'Remote change'], { cwd: contributor });
+    await git('git', ['push', 'origin', 'main'], { cwd: contributor });
+    finishImplementation('{"status":"completed","summary":"Done","commitMessage":"feat: change shared file"}');
+    await waitFor(() => ['failed', 'done', 'waiting'].includes(run.integration[1].status));
+
+    expect(run.integration.map((task: { status: string }) => task.status))
+      .toEqual(['done', 'waiting', 'pending', 'pending', 'pending', 'pending']);
+    expect(run.recovery.status).toBe('waiting');
+    expect(run.recovery.question).toBe(conflictQuestion);
+    expect(conflictAttempts).toBe(1);
+    await expect(git('git', ['--git-dir', remote, 'rev-parse', '--verify', 'refs/heads/feature/unresolved']))
+      .rejects.toThrow();
+  });
+
+  test('does not request conflict resolution for a conflict-free merge', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    let conflictAttempts = 0;
+    const conflictPrompts: string[] = [];
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/no-conflict'), undefined, {
+        onPrompt: (prompt) => conflictPrompts.push(prompt),
+        onConflict: async () => { conflictAttempts++; },
+      }),
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+
+    const run = workflow.start('Create a greeting');
+    await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+
+    expect(run.integration.map((task: { status: string }) => task.status))
+      .toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
+    expect(run.recovery.status).toBe('completed');
+    expect(conflictAttempts).toBe(0);
+    expect(conflictPrompts.some((prompt) => prompt.includes('Resolve the merge conflicts'))).toBe(false);
   });
 
   test('continues an integration step without repeating completed integration work', async () => {
