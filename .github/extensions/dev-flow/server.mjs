@@ -198,10 +198,10 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
             const persistedRunIds = new Set(persistedRuns.map((run) => run.id));
             const runs = new Map(persistedRuns.map((run) => [run.id, run]));
             for (const run of await listSharedRuns()) {
-              if (!persistedRunIds.has(run.id) && run.recovery?.status !== 'completed') runs.set(run.id, run);
+              if (persistedRunIds.has(run.id)) runs.set(run.id, run);
             }
             for (const run of workflow.list()) {
-              if (persistedRunIds.has(run.id) || run.recovery?.status !== 'completed') runs.set(run.id, run);
+              if (persistedRunIds.has(run.id)) runs.set(run.id, run);
             }
             const cwd = await workflow.context();
             response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ runs: [...runs.values()], cwd }));
