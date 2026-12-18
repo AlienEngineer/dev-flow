@@ -68,6 +68,7 @@ workflow = createWorkflow({
   getProjectInstructions: projectInstructions.read,
   openProjectInstruction: projectInstructions.open,
   approveImplementation: approveAll,
+  isSessionActive: (id) => registry.isActive(id),
   onError: (error) => session.log(`Dev Flow: ${error.message}`, { level: 'error' }),
 });
 await workflow.ready;

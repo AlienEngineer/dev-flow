@@ -124,6 +124,11 @@
     .recovery-controls[hidden] { display: none; }
     .recovery-controls button { padding: 7px 10px; border: 1px solid #466185; border-radius: 6px; background: #14243b; font-size: 12px; }
     .recovery-controls button:disabled { cursor: wait; opacity: .6; }
+    .clarification { margin-top: 16px; padding: 16px; border: 1px solid #80652f; border-radius: 8px; background: #211d16; }
+    .clarification[hidden] { display: none; }
+    .clarification p { margin: 8px 0; color: #e8edf5; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .clarification textarea { display: block; width: 100%; min-height: 88px; padding: 8px; color: inherit; background: #0e1520; border: 1px solid #466185; border-radius: 6px; font: inherit; }
+    .clarification button { margin-top: 8px; padding: 7px 10px; border: 1px solid #466185; border-radius: 6px; background: #14243b; }
     #recovery-status { margin: 0; color: #9baac0; font-size: 12px; }
     #recovery-status.error { color: #ffc2c2; }
     #failure-dialog { width: min(560px, calc(100% - 32px)); max-height: calc(100% - 32px); padding: 24px; color: #e8edf5; border: 1px solid #466185; border-radius: 12px; background: #151e2b; }
@@ -177,6 +182,15 @@
         <div class="summary-heading"><strong id="progress-label">Waiting for task activity</strong><span id="progress-count" class="summary-count">0 / 13 tasks</span></div>
         <p id="progress-detail">Select a session to view its progress.</p>
         <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
+        <form id="clarification" class="clarification" aria-live="polite" hidden>
+          <strong>Dev Flow needs your input</strong>
+          <p id="clarification-reason"></p>
+          <label for="clarification-answer" id="clarification-question"></label>
+          <p class="hint">Do not include passwords, tokens, or other secrets. The answer is saved with the flow.</p>
+          <textarea id="clarification-answer" required maxlength="10000"></textarea>
+          <button id="clarification-submit" type="submit">Answer and continue</button>
+          <p id="clarification-status" role="status" aria-live="polite"></p>
+        </form>
         <div id="recovery-controls" class="recovery-controls" hidden>
           <button id="recovery-button" type="button"></button>
           <p id="recovery-status" role="status" aria-live="polite"></p>
@@ -319,6 +333,12 @@
     const recoveryControls = document.getElementById('recovery-controls');
     const recoveryButton = document.getElementById('recovery-button');
     const recoveryStatus = document.getElementById('recovery-status');
+    const clarification = document.getElementById('clarification');
+    const clarificationReason = document.getElementById('clarification-reason');
+    const clarificationQuestion = document.getElementById('clarification-question');
+    const clarificationAnswer = document.getElementById('clarification-answer');
+    const clarificationSubmit = document.getElementById('clarification-submit');
+    const clarificationStatus = document.getElementById('clarification-status');
     const instructionStatus = document.getElementById('instruction-status');
     const queueList = document.getElementById('queue-list');
     const queueStatus = document.getElementById('queue-status');
@@ -332,6 +352,7 @@
     const failureDismiss = document.getElementById('failure-dismiss');
     const failurePrompts = [];
     const reportedRunFailures = new Set();
+    const reportedWaitingRuns = new Set();
     const reportedFailureKeys = new Set();
     let activeFailureAction;
     let failureActionRequested = false;
@@ -463,15 +484,16 @@
           if (reportedRunFailures.has(run.id)) continue;
           reportedRunFailures.add(run.id);
           const failedTask = [
-            ...(run.tasks || []), run.planning, run.testCase, run.implementation,
+            ...(run.tasks || []), run.planning, run.testCase,
             ...(run.implementation?.tasks || []),
             ...(run.implementation?.verification ? [run.implementation.verification] : []),
+            run.implementation,
             ...(run.integration || []),
           ].find((task) => task?.status === 'failed');
           showFailurePrompt({
             title: 'Development flow failed',
             what: `${run.branch || run.id}${failedTask ? ` failed during ${failedTask.label}` : ' failed'}.`,
-            details: failedTask?.output || '',
+            details: failedTask?.output?.split('\nError: ').at(-1)?.trim() || '',
             next: failedTask
               ? `Select "${failedTask.label}" to inspect its full output. Fix the issue, then use Retry failed flow to retry from the failed step.`
               : 'Inspect the failed task output, resolve the issue, then use Retry failed flow.',
@@ -485,6 +507,19 @@
         }
         for (const runId of reportedRunFailures) {
           if (!failedRunIds.has(runId)) reportedRunFailures.delete(runId);
+        }
+        const waitingRunIds = new Set();
+        for (const run of runs) {
+          if (run.recovery?.status !== 'waiting') continue;
+          waitingRunIds.add(run.id);
+          if (run.ownerSessionId === data.currentSession && !reportedWaitingRuns.has(run.id)) {
+            selectedRun = run.id;
+            selectedTask = run.recovery.currentStepId;
+          }
+          reportedWaitingRuns.add(run.id);
+        }
+        for (const runId of reportedWaitingRuns) {
+          if (!waitingRunIds.has(runId)) reportedWaitingRuns.delete(runId);
         }
         sessionCount.textContent = String(new Set([...data.sessions, ...runs.map((run) => run.id)]).size);
         if (!data.sessions.includes(selected)) {
@@ -524,7 +559,7 @@
             button.dataset.runId = run.id;
             button.addEventListener('click', () => { selectedRun = run.id; selectedTask = undefined; renderSelection(); });
             item.append(button);
-            if (run.recovery?.status !== 'running') {
+            if (!['running', 'waiting'].includes(run.recovery?.status)) {
               const removeButton = document.createElement('button');
               removeButton.type = 'button';
               removeButton.className = 'sidebar-remove';
@@ -731,12 +766,14 @@
       ]));
     }
     function sidebarStatus(status, run) {
+      if (status === 'waiting') return { label: 'Needs input', className: 'waiting' };
       if (status === 'running') return { label: `${completionPercentage(run)}%`, className: 'running' };
       if (status === 'completed') return { label: 'Complete', className: 'done' };
       return { label: 'Pending', className: 'pending' };
     }
     function sessionStatus(sessionId) {
       const sessionRuns = runs.filter((run) => run.ownerSessionId === sessionId);
+      if (sessionRuns.some((run) => run.recovery?.status === 'waiting')) return sidebarStatus('waiting');
       const runningRun = sessionRuns.find((run) => run.recovery?.status === 'running');
       if (runningRun) return sidebarStatus('running', runningRun);
       const statuses = sessionRuns.map((run) => run.recovery?.status);
@@ -821,6 +858,14 @@
     }
     function renderSelection() {
       const run = runs.find((entry) => entry.id === selectedRun);
+      if (clarification.dataset.runId !== (run?.id || '')) {
+        clarification.dataset.runId = run?.id || '';
+        clarificationAnswer.value = '';
+        clarificationStatus.textContent = '';
+      }
+      clarification.hidden = run?.recovery?.status !== 'waiting';
+      clarificationReason.textContent = (run?.recovery?.reason || '').slice(-4000);
+      clarificationQuestion.textContent = run?.recovery?.question || '';
       if (recoveryMessageRunId !== run?.id) {
         recoveryMessageRunId = run?.id;
         recoveryStatus.textContent = '';
@@ -886,7 +931,7 @@
         : status === 'running' ? 'Development flow in progress' : 'Development flow pending';
       const blocked = currentTasks.find((entry) => entry.status === 'blocked');
       const waiting = currentTasks.find((entry) => entry.status === 'waiting');
-      progressDetail.textContent = waiting ? `${waiting.label} needs clarification. Select the task to answer.`
+      progressDetail.textContent = waiting ? `${waiting.label} needs clarification. Answer above to continue.`
         : blocked ? `${blocked.label} is blocked. Select the task to view its output.`
         : failed ? `${failed.label} failed. Select the task to view its output.`
         : running ? `${running.label} is running.`
@@ -909,6 +954,29 @@
         detailsOutput.textContent = task.output || 'No output yet.';
       }
     }
+    clarification.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const run = runs.find((entry) => entry.id === selectedRun);
+      if (!run || run.recovery?.status !== 'waiting') return;
+      clarificationSubmit.disabled = true;
+      clarificationStatus.textContent = 'Sending your answer...';
+      try {
+        const response = await fetch(`runs/${encodeURIComponent(run.id)}/answer`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ answer: clarificationAnswer.value }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        clarificationAnswer.value = '';
+        clarificationStatus.textContent = '';
+        await refresh();
+      } catch (failure) {
+        clarificationStatus.textContent = `Unable to continue: ${failure.message}`;
+      } finally {
+        clarificationSubmit.disabled = false;
+      }
+    });
     async function recoverRun(action) {
       const run = runs.find((entry) => entry.id === selectedRun);
       const expectedState = action === 'retry' ? 'failed' : 'stopped';

@@ -133,7 +133,7 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
           }
           const [encodedId, action, ...extra] = request.url.slice(`${base}runs/`.length).split('/');
           const removing = request.method === 'DELETE' && action === undefined;
-          if (!encodedId || extra.length || !(removing || (request.method === 'POST' && ['retry', 'resume'].includes(action)))) {
+          if (!encodedId || extra.length || !(removing || (request.method === 'POST' && ['retry', 'resume', 'answer'].includes(action)))) {
             response.writeHead(404).end();
             return;
           }
@@ -157,7 +157,7 @@ export function createServer(listSessions, currentSession, workflow, listSharedR
             if (!value || typeof value !== 'object' || Array.isArray(value)) {
               throw Object.assign(new Error('Request body must be a JSON object.'), { statusCode: 400 });
             }
-            const run = await workflow[action](id);
+            const run = action === 'answer' ? await workflow.answer(id, value.answer) : await workflow[action](id);
             response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(run));
           } catch (error) {
             response.writeHead(error.statusCode || 500, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: error.message }));

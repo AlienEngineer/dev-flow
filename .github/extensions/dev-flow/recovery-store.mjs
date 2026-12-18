@@ -3,7 +3,7 @@ import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 
 import { join } from 'node:path';
 
 const VERSION = 1;
-const RECOVERY_STATES = new Set(['running', 'failed', 'stopped', 'completed']);
+const RECOVERY_STATES = new Set(['running', 'waiting', 'failed', 'stopped', 'completed']);
 
 export async function createRecoveryStore(directory) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
