@@ -133,6 +133,40 @@ async function waitFor(predicate: () => boolean) {
   }
 }
 
+async function createQueueRenderer(queuedPrompts: Array<{ id: string; prompt: string; status: string }>) {
+  const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+  const renderQueueSource = page.match(/function renderQueue\(\) \{[\s\S]*?\n    \}/)?.[0];
+  if (!renderQueueSource) throw new Error('Queue rendering logic was not found');
+
+  class FakeQueueElement {
+    children: FakeQueueElement[] = [];
+    textContent = '';
+    className = '';
+    disabled = false;
+    type = '';
+    constructor(readonly tagName: string) {}
+    append(...children: FakeQueueElement[]) { this.children.push(...children); }
+    replaceChildren() { this.children = []; }
+    setAttribute(_name: string, _value: string) {}
+    addEventListener(_event: string, _handler: () => void) {}
+  }
+
+  const queueList = new FakeQueueElement('ul');
+  const renderQueue = new Function(
+    'queueList', 'queuedPrompts', 'document', 'updateQueue',
+    `${renderQueueSource}\nreturn renderQueue;`,
+  )(
+    queueList, queuedPrompts,
+    { createElement: (tag: string) => new FakeQueueElement(tag) },
+    () => {},
+  ) as () => void;
+
+  return {
+    renderQueue,
+    prompts: () => queueList.children.map((item) => item.children[0].textContent),
+  };
+}
+
 function flowArrowStates(page: string, taskStatus: string) {
   const stageStatusSource = page.match(/function stageStatus\(stageTasks\) \{[\s\S]*?\n    \}/)?.[0];
   const completedLinksSource = page.match(/const completedLinks = \{([\s\S]*?)\n      \};/)?.[1];
@@ -592,6 +626,64 @@ describe('dev-flow', () => {
     expect(await sessions.json()).toEqual({ sessions: ['session-a'], currentSession: 'session-a' });
     expect((await fetch(new URL('/', url))).status).toBe(404);
     expect((await fetch(url, { method: 'POST' })).status).toBe(405);
+  });
+
+  test('C1 shows pending work while excluding completed work', async () => {
+    const queuedPrompts = [
+      { id: 'review', prompt: 'Review draft', status: 'pending' },
+      { id: 'tests', prompt: 'Update tests', status: 'pending' },
+      { id: 'release', prompt: 'Ship release', status: 'done' },
+    ];
+    const queue = await createQueueRenderer(queuedPrompts);
+
+    queue.renderQueue();
+
+    expect(queue.prompts()).toEqual(['Review draft', 'Update tests']);
+    expect(queue.prompts()).not.toContain('Ship release');
+  });
+
+  test('C2 shows no work when nothing is pending', async () => {
+    const queue = await createQueueRenderer([
+      { id: 'review', prompt: 'Review draft', status: 'done' },
+      { id: 'tests', prompt: 'Update tests', status: 'done' },
+    ]);
+
+    queue.renderQueue();
+
+    expect(queue.prompts()).toEqual([]);
+  });
+
+  test('C3 removes work from the side panel when it is completed', async () => {
+    const review = { id: 'review', prompt: 'Review draft', status: 'pending' };
+    const queue = await createQueueRenderer([review]);
+
+    queue.renderQueue();
+    expect(queue.prompts()).toEqual(['Review draft']);
+
+    review.status = 'done';
+    queue.renderQueue();
+
+    expect(queue.prompts()).not.toContain('Review draft');
+  });
+
+  test('Things to do excludes all non-pending queue states', async () => {
+    const queuedPrompts = [
+      { id: 'pending-1', prompt: 'Pending prompt one', status: 'pending' },
+      { id: 'running', prompt: 'Running prompt', status: 'running' },
+      { id: 'waiting', prompt: 'Waiting prompt', status: 'waiting' },
+      { id: 'done', prompt: 'Completed prompt', status: 'done' },
+      { id: 'failed', prompt: 'Failed prompt', status: 'failed' },
+      { id: 'blocked', prompt: 'Blocked prompt', status: 'blocked' },
+      { id: 'stopped', prompt: 'Stopped prompt', status: 'stopped' },
+      { id: 'pending-2', prompt: 'Pending prompt two', status: 'pending' },
+    ];
+    const queue = await createQueueRenderer(queuedPrompts);
+
+    queue.renderQueue();
+
+    expect(queue.prompts()).toEqual([
+      'Pending prompt one', 'Pending prompt two',
+    ]);
   });
 
   test('C1 presents multiple selectable answers and an Other option', async () => {
@@ -1570,11 +1662,12 @@ describe('dev-flow', () => {
     expect(run.integration.every((task: { status: string }) => ['done', 'skipped'].includes(task.status))).toBe(true);
   });
 
-  test('retries an incomplete verification result without integrating it', async () => {
+  test('rejects verification results that do not return exact case IDs', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const incomplete = JSON.stringify({
       status: 'completed', summary: 'Done', commitMessage: 'feat: add greeting',
-      implementedCases: [], testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
+      implementedCases: ['C1: Add greeting support'],
+      testResults: { commands: ['bun test'], passed: 1, failed: 0, output: '1 pass' },
     });
     const prompts: string[] = [];
     const workflow = createTestWorkflow({
@@ -2305,7 +2398,7 @@ describe('dev-flow', () => {
     expect(unresolvedFiles).toContain('shared.txt');
     await writeFile(join(run.cwd, 'shared.txt'), 'resolved externally\n');
     allowConflictAgentToReturn();
-    await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+    await waitFor(() => run.recovery.status === 'completed' || run.recovery.status === 'failed');
 
     expect(run.integration.map((task: { status: string }) => task.status))
       .toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
@@ -2363,7 +2456,7 @@ describe('dev-flow', () => {
     expect(run.integration[1].status).toBe('running');
     expect(run.integration[2].status).toBe('pending');
     resolveConflict();
-    await waitFor(() => run.integration[5].status === 'done' || run.integration.some((task: { status: string }) => task.status === 'failed'));
+    await waitFor(() => run.recovery.status === 'completed' || run.recovery.status === 'failed');
     expect(conflictsRequested).toBe(2);
     expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
     expect(conflictPrompts.at(-1)).toContain('The previous conflict-resolution attempt did not resolve the conflicts');
