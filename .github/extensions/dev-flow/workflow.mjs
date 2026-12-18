@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { access, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { implementationAgent } from './implementation-agent.mjs';
+import { implementationAgent, userQuestionGuidance } from './implementation-agent.mjs';
 import { taskPlanningAgent } from './task-planning-agent.mjs';
 import { testCaseAgent, testCaseResponseSchema } from './test-case-agent.mjs';
 import { integrate } from './integration-agent.mjs';
@@ -19,12 +19,55 @@ function blockedStepChoice(answer) {
   return requestsSolution ? 'solution' : 'interrupt';
 }
 
+function normalizeQuestionOptions(options) {
+  if (options === undefined) return undefined;
+  if (!Array.isArray(options) || !options.length || options.some((option) => typeof option !== 'string' || !option.trim())) {
+    throw new Error('Question options must be a non-empty list of strings.');
+  }
+  const normalized = [];
+  for (const option of options) {
+    const value = option.trim();
+    if (!normalized.some((existing) => existing.toLowerCase() === value.toLowerCase())) normalized.push(value);
+  }
+  const otherIndex = normalized.findIndex((option) => option.toLowerCase() === 'other');
+  if (otherIndex < 0) normalized.push('Other');
+  else normalized[otherIndex] = 'Other';
+  return normalized;
+}
+
+function submittedResponse(value, options) {
+  if (typeof value === 'string') {
+    if (!value.trim() || value.length > 10000) {
+      throw Object.assign(new Error('Answer must contain between 1 and 10000 characters.'), { statusCode: 400 });
+    }
+    return { answer: value.trim() };
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some((key) => !['selectedOption', 'otherText'].includes(key)) ||
+      typeof value.selectedOption !== 'string' || !value.selectedOption.trim() || !options?.includes(value.selectedOption.trim())) {
+    throw Object.assign(new Error('Choose a valid answer option.'), { statusCode: 400 });
+  }
+  const selectedOption = value.selectedOption.trim();
+  if (selectedOption === 'Other') {
+    if (typeof value.otherText !== 'string' || !value.otherText.trim() || value.otherText.length > 10000) {
+      throw Object.assign(new Error('Other answers must contain between 1 and 10000 characters.'), { statusCode: 400 });
+    }
+    const otherText = value.otherText.trim();
+    return { answer: 'Other: ' + otherText, response: { selectedOption, otherText } };
+  }
+  if (value.otherText !== undefined) {
+    throw Object.assign(new Error('Free-text answers are only valid with the Other option.'), { statusCode: 400 });
+  }
+  return { answer: 'Selected option: ' + selectedOption, response: { selectedOption } };
+}
+
 export const implementationVerificationResponseSchema = {
   type: 'object',
   properties: {
     status: { type: 'string', enum: ['completed', 'blocked'] },
     summary: { type: 'string' },
     question: { type: 'string' },
+    options: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
     commitMessage: { type: 'string' },
     implementedCases: { type: 'array', items: { type: 'string' } },
     testResults: {
@@ -450,6 +493,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
               status: { type: 'string', enum: ['completed', 'blocked'] },
               summary: { type: 'string' },
               question: { type: 'string' },
+              options: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
               commitMessage: { type: 'string' },
             },
             required: ['status', 'summary', 'question', 'commitMessage'],
@@ -461,7 +505,10 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           throw new Error('Implementation agent returned an invalid completion result.');
         }
         if (result.status === 'blocked') {
-          throw Object.assign(new Error(`Implementation blocked: ${result.summary}`), { question: result.question });
+          throw Object.assign(new Error(`Implementation blocked: ${result.summary}`), {
+            question: result.question,
+            options: normalizeQuestionOptions(result.options),
+          });
         }
         if (!observedMessages.has(implementationResponse?.data?.messageId) && !streamedMessages.has(implementationResponse?.data?.messageId)) {
           run.implementation.output += `\n${implementationResponse.data.content}\n`;
@@ -502,7 +549,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             for (let attempt = 1; attempt <= verificationAttempts; attempt++) {
               if (closed) throw new Error('Dev Flow is shutting down.');
               const verificationResponse = await implementationSession.sendAndWait({
-                prompt: `Complete the test work for this request in ${worktree} on branch ${run.branch}. Implement a focused automated test for each supplied behavior case, preserving each case ID and expected outcome unless a later user clarification changes that outcome. Run the relevant tests and checks. If any check fails, fix the production behavior or test and rerun it; also resolve configuration, dependency, or tool version issues where permitted, following repository instructions and lockfiles. Investigate and repair the reported problem rather than merely repeating the failed command. Do not report success while failures remain. If blocked, explain the obstacle in summary and ask a specific question that would unblock the work in question; never request secrets. Otherwise set question to an empty string. Return every supplied case ID in order, the exact test and check commands, pass/fail counts, and complete useful output. If no behavior cases were supplied, still run the relevant existing tests and report the results. Return status "completed" only when every supplied case is implemented, all relevant checks pass, and at least one test passes when behavior cases were supplied.${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nOriginal request:\n${prompt}${previousFailure}\n\nTest-case specification:\n${JSON.stringify({ testCases }, null, 2)}`,
+                prompt: `Complete the test work for this request in ${worktree} on branch ${run.branch}. Implement a focused automated test for each supplied behavior case, preserving each case ID and expected outcome unless a later user clarification changes that outcome. Run the relevant tests and checks. If any check fails, fix the production behavior or test and rerun it; also resolve configuration, dependency, or tool version issues where permitted, following repository instructions and lockfiles. Investigate and repair the reported problem rather than merely repeating the failed command. Do not report success while failures remain. If blocked, explain the obstacle in summary and ask a specific question that would unblock the work in question; ${userQuestionGuidance} Never request secrets. Otherwise set question to an empty string. Return every supplied case ID in order, the exact test and check commands, pass/fail counts, and complete useful output. If no behavior cases were supplied, still run the relevant existing tests and report the results. Return status "completed" only when every supplied case is implemented, all relevant checks pass, and at least one test passes when behavior cases were supplied.${instructions.implementation ? `\n\nProject-specific implementation instructions:\n${instructions.implementation}` : ''}\n\nOriginal request:\n${prompt}${previousFailure}\n\nTest-case specification:\n${JSON.stringify({ testCases }, null, 2)}`,
                 responseSchema: implementationVerificationResponseSchema,
               }, 1200000);
               if (closed) throw new Error('Dev Flow is shutting down.');
@@ -532,6 +579,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
                 if (result.status !== 'completed' || testResults.failed > 0 || (caseIds.length > 0 && testResults.passed < 1)) {
                   throw Object.assign(new Error(`Implementation could not complete test verification: ${result.summary}\n${testResults.output}`), {
                     question: result.question,
+                    options: result.status === 'blocked' ? normalizeQuestionOptions(result.options) : undefined,
                     reason: `Verification blocked: ${result.summary}`,
                     needsInput: result.status === 'blocked' && typeof result.question === 'string' && Boolean(result.question.trim()),
                   });
@@ -630,6 +678,8 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             run.recovery.currentStepId = task.id;
             run.recovery.reason = error.message;
             run.recovery.question = typeof error.question === 'string' ? error.question.trim() : '';
+            delete run.recovery.options;
+            if (run.recovery.question && error.options !== undefined) run.recovery.options = normalizeQuestionOptions(error.options);
           },
           resolveConflicts: async (conflicts, previousFailure) => {
             current = run.implementation;
@@ -665,13 +715,14 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       async function implementConflicts(conflicts, previousFailure = '') {
         if (!implementationSession) throw new Error('The implementation session is unavailable for conflict resolution.');
         const resolution = await implementationSession.sendAndWait({
-          prompt: `Resolve the merge conflicts in ${worktree} on branch ${run.branch}. Only modify these paths: ${JSON.stringify(conflicts)}. Do not stage or commit changes. Preserve the intent of the original request. Inspect the repository state to determine whether each conflict is resolved; never ask the user to confirm that conflicts are resolved. Report blocked only if the repository still contains unresolved conflicts that you cannot resolve. If blocked, explain the obstacle in summary and ask a specific question that would unblock the work in question; never request secrets. Otherwise set question to an empty string.${instructions.integration ? `\n\nProject-specific integration instructions:\n${instructions.integration}` : ''}${previousFailure ? `\n\nThe previous conflict-resolution attempt did not resolve the conflicts. Diagnose and fix this specific problem before returning:\n${previousFailure}` : ''}\n\n${prompt}`,
+          prompt: `Resolve the merge conflicts in ${worktree} on branch ${run.branch}. Only modify these paths: ${JSON.stringify(conflicts)}. Do not stage or commit changes. Preserve the intent of the original request. Inspect the repository state to determine whether each conflict is resolved; never ask the user to confirm that conflicts are resolved. Report blocked only if the repository still contains unresolved conflicts that you cannot resolve. If blocked, explain the obstacle in summary and ask a specific question that would unblock the work in question; ${userQuestionGuidance} Never request secrets. Otherwise set question to an empty string.${instructions.integration ? `\n\nProject-specific integration instructions:\n${instructions.integration}` : ''}${previousFailure ? `\n\nThe previous conflict-resolution attempt did not resolve the conflicts. Diagnose and fix this specific problem before returning:\n${previousFailure}` : ''}\n\n${prompt}`,
           responseSchema: {
             type: 'object',
             properties: {
               status: { type: 'string', enum: ['completed', 'blocked'] },
               summary: { type: 'string' },
               question: { type: 'string' },
+              options: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
               commitMessage: { type: 'string' },
             },
             required: ['status', 'summary', 'question', 'commitMessage'],
@@ -682,6 +733,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         if (!['completed', 'blocked'].includes(value.status)) {
           throw new Error('Implementation agent returned an invalid conflict-resolution result.');
         }
+        if (value.status === 'blocked') value.options = normalizeQuestionOptions(value.options);
         return value;
       }
     } catch (error) {
@@ -704,6 +756,8 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         current.output += `\nError: ${error.message}\n`;
         run.recovery.status = 'failed';
         run.recovery.question = typeof error.question === 'string' ? error.question.trim() : '';
+        delete run.recovery.options;
+        if (run.recovery.question && error.options !== undefined) run.recovery.options = normalizeQuestionOptions(error.options);
         run.recovery.reason = error.reason || error.message;
         run.recovery.currentStepId ??= current.id;
       }
@@ -751,9 +805,11 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         const errorOutput = task?.output?.split('\nError: ').at(-1)?.trim();
         run.recovery.reason ||= errorOutput || 'The current step could not be completed.';
         const blockedQuestion = run.recovery.question?.trim();
-        if (blockedQuestion) {
+        if (blockedQuestion && !run.recovery.options?.length) {
           run.recovery.choiceRequired = true;
           run.recovery.question = `Should Copilot try to find a solution, or should it interrupt the flow? The blocked step asked: ${blockedQuestion}`;
+        } else if (blockedQuestion) {
+          delete run.recovery.choiceRequired;
         } else {
           run.recovery.question ||= 'What information or action should Dev Flow use to resolve this obstacle? If it requires an external change, make that change first and describe what you did.';
         }
@@ -869,18 +925,23 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
   async function answer(id, value) {
     await ready;
     if (closed) throw new Error('Dev Flow is shutting down.');
-    if (typeof value !== 'string' || !value.trim() || value.length > 10000) {
+    if (typeof value === 'string') {
+      if (!value.trim() || value.length > 10000) {
+        throw Object.assign(new Error('Answer must contain between 1 and 10000 characters.'), { statusCode: 400 });
+      }
+    } else if (!value || typeof value !== 'object' || Array.isArray(value)) {
       throw Object.assign(new Error('Answer must contain between 1 and 10000 characters.'), { statusCode: 400 });
     }
     const run = runs.get(id);
     if (!run) throw Object.assign(new Error('Run not found.'), { statusCode: 404 });
     if (run.recovery.status !== 'waiting') throw Object.assign(new Error('This flow is not waiting for an answer.'), { statusCode: 409 });
+    const submitted = submittedResponse(value, run.recovery.options);
     if (activeCompletion && activeRun !== run) throw Object.assign(new Error('A Dev Flow is already running in this session.'), { statusCode: 409 });
     if (queueProcessing && activeRun !== run) throw Object.assign(new Error('A Dev Flow is already running in this session.'), { statusCode: 409 });
     if (run.ownerSessionId !== ownerSessionId && await isSessionActive(run.ownerSessionId)) {
       throw Object.assign(new Error('Answer this question in the dashboard of the session running this flow.'), { statusCode: 409 });
     }
-    const choice = run.recovery.choiceRequired ? blockedStepChoice(value) : undefined;
+    const choice = run.recovery.choiceRequired ? blockedStepChoice(submitted.answer) : undefined;
     if (run.recovery.choiceRequired && !choice) {
       throw Object.assign(new Error('Choose whether Copilot should find a solution or interrupt the flow.'), { statusCode: 400 });
     }
@@ -891,6 +952,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       const queuedItem = queue.find((item) => item.runId === run.id);
       if (choice === 'interrupt') {
         delete run.recovery.choiceRequired;
+        delete run.recovery.options;
         markStopped(run);
         if (queuedItem) queuedItem.status = 'stopped';
         await persistRun(run);
@@ -902,13 +964,20 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         return run;
       }
       const answer = choice === 'solution'
-        ? `Please try to find a solution. User's answer: ${value.trim()}`
-        : value.trim();
-      (run.recovery.clarifications ??= []).push({ reason: run.recovery.reason, question: run.recovery.question, answer });
+        ? `Please try to find a solution. User's answer: ${submitted.answer}`
+        : submitted.answer;
+      (run.recovery.clarifications ??= []).push({
+        reason: run.recovery.reason,
+        question: run.recovery.question,
+        ...(run.recovery.options ? { options: run.recovery.options } : {}),
+        answer,
+        ...(submitted.response ? { response: submitted.response } : {}),
+      });
       run.ownerSessionId = ownerSessionId;
       run.recovery.status = 'running';
       if (queuedItem) queuedItem.status = 'running';
       delete run.recovery.choiceRequired;
+      delete run.recovery.options;
       delete run.recovery.question;
       delete run.recovery.reason;
       await persistRun(run);

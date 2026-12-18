@@ -129,6 +129,15 @@
     .clarification p { margin: 8px 0; color: #e8edf5; white-space: pre-wrap; overflow-wrap: anywhere; }
     .clarification textarea { display: block; width: 100%; min-height: 88px; padding: 8px; color: inherit; background: #0e1520; border: 1px solid #466185; border-radius: 6px; font: inherit; }
     .clarification button { margin-top: 8px; padding: 7px 10px; border: 1px solid #466185; border-radius: 6px; background: #14243b; }
+    #question-dialog { width: min(560px, calc(100% - 32px)); max-height: calc(100% - 32px); padding: 24px; color: #e8edf5; border: 1px solid #80652f; border-radius: 12px; background: #211d16; }
+    #question-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+    #question-dialog h2 { margin: 0 0 16px; font-size: 18px; }
+    #question-dialog .clarification { margin: 0; padding: 0; border: 0; background: transparent; }
+    #clarification-options { margin: 16px 0; padding: 12px; border: 1px solid #466185; border-radius: 8px; }
+    #clarification-option-list { display: grid; gap: 10px; margin-top: 10px; }
+    #clarification-option-list label { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+    #clarification-option-list input { margin-top: 4px; accent-color: #75e9a6; }
+    #clarification-answer-container[hidden] { display: none; }
     #recovery-status { margin: 0; color: #9baac0; font-size: 12px; }
     #recovery-status.error { color: #ffc2c2; }
     #failure-dialog { width: min(560px, calc(100% - 32px)); max-height: calc(100% - 32px); padding: 24px; color: #e8edf5; border: 1px solid #466185; border-radius: 12px; background: #151e2b; }
@@ -182,15 +191,24 @@
         <div class="summary-heading"><strong id="progress-label">Waiting for task activity</strong><span id="progress-count" class="summary-count">0 / 13 tasks</span></div>
         <p id="progress-detail">Select a session to view its progress.</p>
         <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
-        <form id="clarification" class="clarification" aria-live="polite" hidden>
-          <strong>Dev Flow needs your input</strong>
-          <p id="clarification-reason"></p>
-          <label for="clarification-answer" id="clarification-question"></label>
-          <p class="hint">Do not include passwords, tokens, or other secrets. The answer is saved with the flow.</p>
-          <textarea id="clarification-answer" required maxlength="10000"></textarea>
-          <button id="clarification-submit" type="submit">Answer and continue</button>
-          <p id="clarification-status" role="status" aria-live="polite"></p>
-        </form>
+        <dialog id="question-dialog" aria-labelledby="question-title" aria-describedby="clarification-reason clarification-question">
+          <form id="clarification" class="clarification" aria-live="polite" hidden>
+            <h2 id="question-title">Dev Flow needs your input</h2>
+            <p id="clarification-reason"></p>
+            <p id="clarification-question"></p>
+            <fieldset id="clarification-options" aria-labelledby="clarification-question" hidden>
+              <legend>Choose an option</legend>
+              <div id="clarification-option-list"></div>
+            </fieldset>
+            <p class="hint">Do not include passwords, tokens, or other secrets. The answer is saved with the flow.</p>
+            <div id="clarification-answer-container">
+              <label for="clarification-answer" id="clarification-answer-label">Your answer</label>
+              <textarea id="clarification-answer" required maxlength="10000"></textarea>
+            </div>
+            <button id="clarification-submit" type="submit">Answer and continue</button>
+            <p id="clarification-status" role="status" aria-live="polite"></p>
+          </form>
+        </dialog>
         <div id="recovery-controls" class="recovery-controls" hidden>
           <button id="recovery-button" type="button"></button>
           <p id="recovery-status" role="status" aria-live="polite"></p>
@@ -333,9 +351,14 @@
     const recoveryControls = document.getElementById('recovery-controls');
     const recoveryButton = document.getElementById('recovery-button');
     const recoveryStatus = document.getElementById('recovery-status');
+    const questionDialog = document.getElementById('question-dialog');
     const clarification = document.getElementById('clarification');
     const clarificationReason = document.getElementById('clarification-reason');
     const clarificationQuestion = document.getElementById('clarification-question');
+    const clarificationOptions = document.getElementById('clarification-options');
+    const clarificationOptionList = document.getElementById('clarification-option-list');
+    const clarificationAnswerContainer = document.getElementById('clarification-answer-container');
+    const clarificationAnswerLabel = document.getElementById('clarification-answer-label');
     const clarificationAnswer = document.getElementById('clarification-answer');
     const clarificationSubmit = document.getElementById('clarification-submit');
     const clarificationStatus = document.getElementById('clarification-status');
@@ -356,6 +379,7 @@
     const reportedFailureKeys = new Set();
     let activeFailureAction;
     let failureActionRequested = false;
+    let clarificationQuestionKey;
     function showFailurePrompt({ title, what, details = '', next, actionLabel = 'Got it', action = () => {}, key }) {
       if (key && reportedFailureKeys.has(key)) return;
       if (key) reportedFailureKeys.add(key);
@@ -363,7 +387,7 @@
       renderFailurePrompt();
     }
     function renderFailurePrompt() {
-      if (failureDialog.open || !failurePrompts.length) return;
+      if (failureDialog.open || questionDialog.open || !failurePrompts.length) return;
       const prompt = failurePrompts.shift();
       failureTitle.textContent = prompt.title;
       failureWhat.textContent = prompt.what;
@@ -385,6 +409,8 @@
       failureActionRequested = false;
       renderFailurePrompt();
     });
+    questionDialog.addEventListener('cancel', (event) => event.preventDefault());
+    questionDialog.addEventListener('close', () => renderFailurePrompt());
     updateButton.addEventListener('click', async () => {
       updateButton.disabled = true;
       updateStatus.classList.remove('error');
@@ -856,16 +882,50 @@
         row.querySelector('.task-time').textContent = elapsed(task);
       }
     }
+    function renderClarificationOptions(options) {
+      clarificationOptionList.replaceChildren();
+      options.forEach((option, index) => {
+        const label = document.createElement('label');
+        const input = document.createElement('input');
+        input.type = 'radio';
+        input.name = 'clarification-option';
+        input.value = option;
+        input.required = index === 0;
+        const text = document.createElement('span');
+        text.textContent = option;
+        label.append(input, text);
+        clarificationOptionList.append(label);
+      });
+    }
+    function updateClarificationAnswer() {
+      const selectedOption = clarificationOptionList.querySelector('input[name="clarification-option"]:checked')?.value;
+      const showOtherAnswer = !clarificationOptions.hidden && selectedOption === 'Other';
+      clarificationAnswerContainer.hidden = !clarificationOptions.hidden && !showOtherAnswer;
+      clarificationAnswerLabel.textContent = showOtherAnswer ? 'Other (please specify)' : 'Your answer';
+      clarificationAnswer.required = clarificationOptions.hidden || showOtherAnswer;
+    }
+    clarificationOptions.addEventListener('change', updateClarificationAnswer);
     function renderSelection() {
       const run = runs.find((entry) => entry.id === selectedRun);
-      if (clarification.dataset.runId !== (run?.id || '')) {
-        clarification.dataset.runId = run?.id || '';
+      const waitingForAnswer = run?.recovery?.status === 'waiting';
+      const options = Array.isArray(run?.recovery?.options) ? run.recovery.options : [];
+      const questionKey = waitingForAnswer ? JSON.stringify([run.id, run.recovery.question, options]) : '';
+      if (questionKey !== clarificationQuestionKey) {
+        clarificationQuestionKey = questionKey;
         clarificationAnswer.value = '';
         clarificationStatus.textContent = '';
+        renderClarificationOptions(options);
       }
-      clarification.hidden = run?.recovery?.status !== 'waiting';
+      clarification.hidden = !waitingForAnswer;
+      clarificationOptions.hidden = options.length === 0;
+      updateClarificationAnswer();
       clarificationReason.textContent = (run?.recovery?.reason || '').slice(-4000);
       clarificationQuestion.textContent = run?.recovery?.question || '';
+      if (waitingForAnswer) {
+        if (!questionDialog.open && !failureDialog.open) questionDialog.showModal();
+      } else if (questionDialog.open) {
+        questionDialog.close();
+      }
       if (recoveryMessageRunId !== run?.id) {
         recoveryMessageRunId = run?.id;
         recoveryStatus.textContent = '';
@@ -931,7 +991,7 @@
         : status === 'running' ? 'Development flow in progress' : 'Development flow pending';
       const blocked = currentTasks.find((entry) => entry.status === 'blocked');
       const waiting = currentTasks.find((entry) => entry.status === 'waiting');
-      progressDetail.textContent = waiting ? `${waiting.label} needs clarification. Answer above to continue.`
+      progressDetail.textContent = waiting ? `${waiting.label} needs clarification. Answer the open question to continue.`
         : blocked ? `${blocked.label} is blocked. Select the task to view its output.`
         : failed ? `${failed.label} failed. Select the task to view its output.`
         : running ? `${running.label} is running.`
@@ -958,13 +1018,23 @@
       event.preventDefault();
       const run = runs.find((entry) => entry.id === selectedRun);
       if (!run || run.recovery?.status !== 'waiting') return;
+      const selectedOption = clarificationOptionList.querySelector('input[name="clarification-option"]:checked')?.value;
+      const answer = clarificationOptions.hidden
+        ? clarificationAnswer.value
+        : selectedOption === 'Other'
+          ? { selectedOption, otherText: clarificationAnswer.value }
+          : selectedOption ? { selectedOption } : undefined;
+      if (answer === undefined) {
+        clarificationStatus.textContent = 'Choose an answer before continuing.';
+        return;
+      }
       clarificationSubmit.disabled = true;
       clarificationStatus.textContent = 'Sending your answer...';
       try {
         const response = await fetch(`runs/${encodeURIComponent(run.id)}/answer`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ answer: clarificationAnswer.value }),
+          body: JSON.stringify({ answer }),
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
