@@ -24,7 +24,16 @@ const successfulGh = async (_command: string, args: string[]) => ({
   stdout: args[1] === 'create' ? 'https://github.com/test/repo/pull/1\n' : '',
   stderr: '',
 });
-const createTestWorkflow = (options: Parameters<typeof createWorkflow>[0]) => createWorkflow({ ...options, runGh: options.runGh || successfulGh });
+const createTestWorkflow = (options: Parameters<typeof createWorkflow>[0]) => createWorkflow({
+  ...options,
+  runGh: options.runGh || successfulGh,
+  runShell: options.runShell || (async (command: string, args: string[], config: Parameters<typeof git>[2]) => {
+    return git(command, args, {
+      ...config,
+      env: { ...config?.env, ZDOTDIR: join(dirname(options.worktreeDirectory), 'shell') },
+    });
+  }),
+});
 
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
@@ -44,6 +53,52 @@ async function setupRepository() {
   const directory = join(root, 'source');
   const remote = join(root, 'remote.git');
   const worktreeDirectory = join(root, 'worktrees');
+  const shellDirectory = join(root, 'shell');
+  await mkdir(shellDirectory);
+  await writeFile(join(shellDirectory, '.zshrc'), `
+z() { cd -- "$@"; }
+_is_worktree_help_request() { return 1; }
+cw() {
+  git clone --bare -- "$1" "$2" || return 1
+  z "$2" || return 1
+  local default_branch=$(git --git-dir="$PWD" symbolic-ref --short HEAD) || return 1
+  git --git-dir="$PWD" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || return 1
+  git --git-dir="$PWD" config user.name Test || return 1
+  git --git-dir="$PWD" config user.email test@example.com || return 1
+  git --git-dir="$PWD" fetch origin || return 1
+  aw main || return 1
+  git branch --set-upstream-to="origin/$default_branch" main
+}
+aw() {
+  local branch="$1"
+  local folder=$(echo "$branch" | sed "s/\\//-/g")
+  if ! git --git-dir="$PWD" worktree add "$folder" -b "$branch" 2>/dev/null; then
+    git --git-dir="$PWD" worktree add "$folder" "$branch" || return 1
+  fi
+  z "$folder"
+}
+sw() {
+  local working_dir=$(pwd)
+  local branch="$1"
+  local folder=$(echo "$branch" | sed "s/\\//-/g")
+  local current_branch=$(git branch --show-current 2>/dev/null)
+  if [ "$current_branch" = "dev" ] || [ "$current_branch" = "main" ]; then
+    git pull
+  fi
+  while [ ! -f "HEAD" ]; do
+    if [ "$(pwd)" = "/" ]; then
+      z "$working_dir"
+      return 1
+    fi
+    z ..
+  done
+  if [ ! -d "$folder" ]; then
+    aw "$branch"
+  else
+    z "$folder"
+  fi
+}
+`);
   await mkdir(directory);
   await git('git', ['init', '--bare', '-b', 'main', remote]);
   await git('git', ['init', '-b', 'main'], { cwd: directory });
@@ -1015,8 +1070,8 @@ describe('dev-flow', () => {
     const headers = { Origin: new URL(url).origin, 'Content-Type': 'application/json' };
 
     const removal = await fetch(url + 'runs/missing-session', { method: 'DELETE', headers });
-    expect(removal.status).toBe(404);
-    expect(await removal.json()).toEqual({ error: 'Run not found.' });
+    expect(removal.status).toBe(200);
+    expect(await removal.json()).toEqual({ id: 'missing-session' });
     expect((await (await fetch(url + 'runs')).json()).runs).toEqual([session1]);
   });
 
@@ -1302,7 +1357,8 @@ describe('dev-flow', () => {
     expect(run.implementation.aiTokenUsage).toBe(600);
     expect(run.implementation.tasks.map((task: { aiTokenUsage: number }) => task.aiTokenUsage)).toEqual([150, 150, 150]);
     expect(run.tasks[1].output).toContain('refs/remotes/origin/main');
-    expect(run.tasks[2].output).toContain('git worktree add -b feature/add-login');
+    expect(run.tasks[2].output).toContain('$ cw ');
+    expect(run.tasks[2].output).toContain('sw feature/add-login');
     expect((await git('git', ['branch', '--show-current'], { cwd: directory })).stdout.trim()).toBe('main');
     expect((await git('git', ['branch', '--show-current'], { cwd: run.cwd })).stdout.trim()).toBe('feature/add-login');
     await waitFor(() => run.implementation.status === 'done');
@@ -1336,9 +1392,9 @@ describe('dev-flow', () => {
     expect(run.recovery.status).toBe('completed');
     expect(run.sourceIsBare).toBe(true);
     expect(run.sourceDirectory).toBe(sessions[0].workingDirectory);
-    expect(run.cwd).toBe(join(worktreeDirectory, run.id));
+    expect(run.cwd).toBe(join(await realpath(bareDirectory), 'feature-bare-workflow'));
     expect(sessions.slice(1).map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
-    expect(run.tasks[2].output).toContain('worktree add -b feature/bare-workflow');
+    expect(run.tasks[2].output).toContain('sw feature/bare-workflow');
     expect((await git('git', ['branch', '--show-current'], { cwd: run.cwd })).stdout.trim()).toBe(run.branch);
     expect((await git('git', ['--git-dir', bareDirectory, 'branch', '--list', run.branch], { cwd: root })).stdout).toContain(run.branch);
     const worktrees = (await git('git', ['--git-dir', bareDirectory, 'worktree', 'list', '--porcelain'], { cwd: root })).stdout;
@@ -1354,7 +1410,7 @@ describe('dev-flow', () => {
   test('C2: Task files and commits stay in the setup worktree, not the bare checkout', async () => {
     const { bareDirectory, root, worktreeDirectory, sessions, run } = await runBareRepositoryWorkflow();
     expect(run.recovery.status).toBe('completed');
-    expect(run.cwd).toBe(join(worktreeDirectory, run.id));
+    expect(run.cwd).toBe(join(await realpath(bareDirectory), 'feature-bare-workflow'));
     expect(sessions.slice(1).map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
     expect((await git('git', ['branch', '--show-current'], { cwd: run.cwd })).stdout.trim()).toBe(run.branch);
     expect(await readFile(join(run.cwd, 'hello.txt'), 'utf8')).toBe('hello\n');
@@ -1369,6 +1425,74 @@ describe('dev-flow', () => {
       return false;
     });
     expect(bareFileExists).toBe(false);
+  });
+
+  test('uses sw from a linked checkout without cloning or changing its branch', async () => {
+    const { bareDirectory, root, worktreeDirectory } = await setupBareRepository();
+    const directory = join(bareDirectory, 'main');
+    await git('git', ['--git-dir', bareDirectory, 'worktree', 'add', directory, 'main']);
+    const sourceHead = (await git('git', ['rev-parse', 'HEAD'], { cwd: directory })).stdout.trim();
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      createClient: () => fakeClient(Promise.resolve('feature/linked-setup')),
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Create a greeting from a linked checkout');
+    await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
+
+    expect(run.recovery.status).toBe('completed');
+    expect(run.setupDirectory).toBe(await realpath(bareDirectory));
+    expect(run.tasks[2].output).toContain('$ sw feature/linked-setup');
+    expect(run.tasks[2].output).not.toContain('$ cw ');
+    expect((await git('git', ['branch', '--show-current'], { cwd: directory })).stdout.trim()).toBe('main');
+    expect((await git('git', ['rev-parse', 'HEAD'], { cwd: directory })).stdout.trim()).toBe(sourceHead);
+    expect((await git('git', ['rev-parse', 'HEAD^'], { cwd: run.cwd })).stdout.trim()).toBe(run.initialHead);
+    expect((await git('git', ['--git-dir', bareDirectory, 'worktree', 'list'], { cwd: root })).stdout).toContain(run.cwd);
+  });
+
+  test('reports a missing sw function and retries the recorded branch without a Git fallback', async () => {
+    const { bareDirectory, worktreeDirectory } = await setupBareRepository();
+    let functionAvailable = false;
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      getWorkingDirectory: async () => bareDirectory,
+      createClient: () => fakeClient(Promise.resolve('feature/function-retry')),
+      runShell: async (command: string, args: string[], config: Parameters<typeof git>[2]) => git(command,
+        functionAvailable ? args : args.map((arg) => arg === '-ic' ? '-fc' : arg), {
+          ...config,
+          env: { ...config?.env, ZDOTDIR: join(dirname(worktreeDirectory), 'shell') },
+        }),
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Create a greeting');
+    await waitFor(() => run.recovery.status === 'failed');
+    expect(run.tasks[2].status).toBe('failed');
+    expect(run.tasks[2].output).toContain('Required worktree function is unavailable: sw');
+    expect(run.planning.status).toBe('pending');
+    const branchName = run.branch;
+    functionAvailable = true;
+    await workflow.retry(run.id);
+    await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
+    expect(run.recovery.status).toBe('completed');
+    expect(run.branch).toBe(branchName);
+    expect(run.tasks[2].output).toContain('$ sw feature/function-retry');
+  });
+
+  test('rejects a task branch matching the default branch before switching worktrees', async () => {
+    const { bareDirectory, worktreeDirectory } = await setupBareRepository();
+    const workflow = createTestWorkflow({
+      worktreeDirectory,
+      getWorkingDirectory: async () => bareDirectory,
+      createClient: () => fakeClient(Promise.resolve('main')),
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('Create a greeting');
+    await waitFor(() => run.recovery.status === 'failed');
+    expect(run.tasks[2].status).toBe('failed');
+    expect(run.tasks[2].output).toContain('The task branch must differ');
+    expect(run.tasks[2].output).not.toContain('$ sw ');
+    expect(run.planning.status).toBe('pending');
   });
 
   test('completes test-only implementation tasks and runs verification before integration', async () => {
@@ -1763,7 +1887,7 @@ describe('dev-flow', () => {
     const duplicate = duplicateWorkflow.start('A request');
     await waitFor(() => duplicate.recovery.status === 'failed');
     expect(duplicate.tasks[0].status).toBe('done');
-    expect(duplicate.tasks[2].output).toContain('already exists');
+    expect(duplicate.tasks[2].output).toContain('The task branch must differ');
     expect(duplicate.implementation.status).toBe('pending');
   });
 

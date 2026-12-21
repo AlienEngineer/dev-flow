@@ -57,7 +57,7 @@ export async function createRecoveryStore(directory) {
       release = await claim(runId, ['failed', 'stopped', 'completed'], 'Only inactive runs can be removed.');
     } catch (error) {
       if (error.code === 'ENOENT') {
-        throw Object.assign(new Error('Run not found.'), { statusCode: 404, cause: error });
+        return { id: runId };
       }
       throw error;
     }

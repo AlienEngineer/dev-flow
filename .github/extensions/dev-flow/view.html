@@ -630,13 +630,7 @@
       if (run.recovery?.status === 'running') return;
       button.disabled = true;
       button.textContent = '...';
-      try {
-        const response = await fetch('runs/' + encodeURIComponent(run.id), {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-        });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+      const removeLocally = () => {
         removedRunIds.add(run.id);
         runs = runs.filter((entry) => entry.id !== run.id);
         for (const item of list.querySelectorAll('li')) {
@@ -648,18 +642,28 @@
           selectedTask = undefined;
         }
         renderedSessions = '';
+        renderSelection();
+      };
+      try {
+        const response = await fetch('runs/' + encodeURIComponent(run.id), {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+        removeLocally();
         removeError = undefined;
         error.hidden = true;
-        renderSelection();
         await refresh();
       } catch (failure) {
+        removeLocally();
         removeError = 'Unable to remove session: ' + failure.message;
         error.textContent = removeError;
         error.hidden = false;
         showFailurePrompt({
           title: 'Could not remove flow',
-          what: failure.message,
-          next: 'The flow record was not removed. Check the error and try again.',
+          what: `The flow was removed from this dashboard, but the server could not confirm removal: ${failure.message}`,
+          next: 'The flow should disappear after refreshing the dashboard.',
         });
       } finally {
         button.disabled = false;

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { access, mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { access, mkdir, realpath } from 'node:fs/promises';
+import { isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { implementationAgent, userQuestionGuidance } from './implementation-agent.mjs';
 import { taskPlanningAgent } from './task-planning-agent.mjs';
@@ -100,7 +100,7 @@ export const implementationResponseSchema = {
   additionalProperties: false,
 };
 
-export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDirectory = join(worktreeDirectory, '..', 'runs'), createClient, getWorkingDirectory, getProjectInstructions = async () => ({}), openProjectInstruction = async () => ({}), approveImplementation, isSessionActive = async () => false, runGit = execFileAsync, runGh = execFileAsync, onError, now = Date.now }) {
+export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDirectory = join(worktreeDirectory, '..', 'runs'), createClient, getWorkingDirectory, getProjectInstructions = async () => ({}), openProjectInstruction = async () => ({}), approveImplementation, isSessionActive = async () => false, runGit = execFileAsync, runGh = execFileAsync, runShell = execFileAsync, onError, now = Date.now }) {
   const runs = new Map();
   const queue = [];
   const clients = new Set();
@@ -238,6 +238,25 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
     }
   }
 
+  async function worktreeFunction(cwd, command, args, task) {
+    task.output += `$ ${command} ${args.join(' ')}\n`;
+    try {
+      const { stdout, stderr } = await runShell('zsh', [
+        '-ic',
+        '(( $+functions[$1] )) || { print -u2 "Required worktree function is unavailable: $1"; exit 1; }; "$@"',
+        'dev-flow', command, ...args,
+      ], {
+        cwd,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      });
+      task.output += `${stdout || ''}${stderr || ''}`;
+    } catch (error) {
+      task.output += `${error.stdout || ''}${error.stderr || ''}`;
+      throw error;
+    }
+  }
+
   async function gh(cwd, args, task) {
     task.output += `$ gh ${args.join(' ')}\n`;
     try {
@@ -362,7 +381,6 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       if (!initialHead) initialHead = run.initialHead;
       if (!base || !initialHead) throw new Error('Recovery state is missing the default branch or base commit.');
 
-      worktree = join(worktreeDirectory, run.id);
       if (branch.status !== 'done') {
         current = branch;
         await startStep(run, branch);
@@ -370,7 +388,42 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             (await sourceGit(['rev-parse', '--verify', 'HEAD'], branch)).trim() !== sourceHead) {
           throw new Error('The original checkout changed during setup.');
         }
+        if (run.branch === base || run.branch === (await sourceGit(['branch', '--show-current'], branch)).trim()) {
+          throw new Error('The task branch must differ from the source and origin default branches.');
+        }
         await mkdir(worktreeDirectory, { recursive: true, mode: 0o700 });
+        if (!run.setupDirectory) {
+          const commonDirectory = (await sourceGit(['rev-parse', '--git-common-dir'], branch)).trim();
+          const commonRoot = isAbsolute(commonDirectory) ? commonDirectory : resolve(root, commonDirectory);
+          const commonIsBare = (await git(commonRoot, ['rev-parse', '--is-bare-repository'], branch, true)).trim() === 'true';
+          run.setupDirectory = commonIsBare ? commonRoot : join(worktreeDirectory, run.id);
+          run.setupNeedsClone = !commonIsBare;
+          await persistRun(run);
+        }
+        let setupDirectory = run.setupDirectory;
+        if (run.setupNeedsClone) {
+          let cloneExists = true;
+          try {
+            await access(setupDirectory);
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+            cloneExists = false;
+          }
+          if (!cloneExists) {
+            const remote = (await sourceGit(['remote', 'get-url', 'origin'], branch)).trim();
+            if (!remote) throw new Error('Origin has no clone URL.');
+            const cloneUrl = isAbsolute(remote) || remote.includes(':') ? remote : resolve(root, remote);
+            await worktreeFunction(worktreeDirectory, 'cw', [cloneUrl, setupDirectory], branch);
+          }
+          if ((await git(setupDirectory, ['rev-parse', '--is-bare-repository'], branch, true)).trim() !== 'true') {
+            throw new Error('cw did not create the expected bare repository.');
+          }
+          await git(setupDirectory, ['fetch', '--no-tags', 'origin', `refs/heads/${base}:refs/remotes/origin/${base}`], branch, true);
+        }
+        setupDirectory = await realpath(setupDirectory);
+        run.setupDirectory = setupDirectory;
+        await persistRun(run);
+        worktree = join(setupDirectory, run.branch.replaceAll('/', '-'));
         let worktreeExists = true;
         try {
           await access(worktree);
@@ -387,33 +440,32 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
             throw new Error('The existing worktree does not match the recorded setup checkpoint.');
           }
         } else {
-          const existingBranch = (await sourceGit(['branch', '--list', '--format=%(refname:short)', run.branch], branch)).trim();
+          const setupGit = (args) => git(setupDirectory, args, branch, true);
+          const existingBranch = (await setupGit(['branch', '--list', '--format=%(refname:short)', run.branch])).trim();
           if (existingBranch && existingBranch !== run.branch) {
             throw new Error(`A different branch matched the requested name ${run.branch}.`);
           }
-          const sourceBranch = existingBranch
-            ? (await sourceGit(['branch', '--show-current'], branch)).trim()
-            : '';
-          if (sourceBranch === run.branch) {
-            throw new Error(`The branch ${run.branch} already exists in the source checkout.`);
-          }
-          if (existingBranch && (await sourceGit(['rev-parse', '--verify', `refs/heads/${run.branch}`], branch)).trim() !== initialHead) {
+          if (existingBranch && (await setupGit(['rev-parse', '--verify', `refs/heads/${run.branch}`])).trim() !== initialHead) {
             throw new Error('The existing branch does not match the recorded setup checkpoint.');
           }
-          await sourceGit(existingBranch
-            ? ['worktree', 'add', worktree, run.branch]
-            : ['worktree', 'add', '-b', run.branch, worktree, initialHead], branch);
-          const actualBranch = (await git(worktree, ['branch', '--show-current'], branch)).trim();
-          const actualHead = (await git(worktree, ['rev-parse', '--verify', 'HEAD'], branch)).trim();
-          if (actualBranch !== run.branch || actualHead !== initialHead) {
-            throw new Error(`Expected branch ${run.branch} at ${initialHead}, found ${actualBranch || '(detached)'} at ${actualHead || '(unknown)'}.`);
-          }
+          if (!existingBranch) await setupGit(['branch', run.branch, initialHead]);
+        }
+        await worktreeFunction(setupDirectory, 'sw', [run.branch], branch);
+        const actualRoot = (await git(worktree, ['rev-parse', '--show-toplevel'], branch)).trim();
+        const actualBranch = (await git(worktree, ['branch', '--show-current'], branch)).trim();
+        const actualHead = (await git(worktree, ['rev-parse', '--verify', 'HEAD'], branch)).trim();
+        if (actualRoot !== worktree || actualBranch !== run.branch || actualHead !== initialHead ||
+            await git(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], branch)) {
+          throw new Error(`Expected a clean worktree for branch ${run.branch} at ${initialHead}, found ${actualBranch || '(detached)'} at ${actualHead || '(unknown)'}.`);
         }
         run.cwd = worktree;
         await completeStep(run, branch);
       } else {
-        worktree = run.cwd ?? worktree;
-        if (worktree !== join(worktreeDirectory, run.id)) {
+        worktree = run.cwd;
+        const expectedWorktree = run.setupDirectory
+          ? join(run.setupDirectory, run.branch.replaceAll('/', '-'))
+          : join(worktreeDirectory, run.id);
+        if (worktree !== expectedWorktree) {
           throw new Error('The saved worktree path does not match this run.');
         }
       }

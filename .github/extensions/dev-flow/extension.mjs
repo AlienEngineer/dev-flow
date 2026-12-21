@@ -71,7 +71,7 @@ const projectInstructions = createProjectInstructions({
 workflow = createWorkflow({
   ownerSessionId: session.sessionId,
   worktreeDirectory: join(homedir(), '.copilot', 'dev-flow', 'worktrees'),
-  createClient: (workingDirectory) => new CopilotClient({ workingDirectory }),
+  createClient: () => new CopilotClient({ mode: 'coding-agent' }),
   getWorkingDirectory: async () => (await session.rpc.metadata.snapshot()).workingDirectory,
   getProjectInstructions: projectInstructions.read,
   openProjectInstruction: projectInstructions.open,
