@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { approveAll, CopilotClient } from '@github/copilot-sdk';
+import { approveAll, CopilotClient, RuntimeConnection } from '@github/copilot-sdk';
 import { joinSession } from '@github/copilot-sdk/extension';
 import { registerSession } from './sessions.mjs';
 import { createServer } from './server.mjs';
@@ -71,7 +71,10 @@ const projectInstructions = createProjectInstructions({
 workflow = createWorkflow({
   ownerSessionId: session.sessionId,
   worktreeDirectory: join(homedir(), '.copilot', 'dev-flow', 'worktrees'),
-  createClient: () => new CopilotClient({ mode: 'coding-agent' }),
+  createClient: () => new CopilotClient({
+    mode: 'coding-agent',
+    runtime: RuntimeConnection.forSpawnedStdio(),
+  }),
   getWorkingDirectory: async () => (await session.rpc.metadata.snapshot()).workingDirectory,
   getProjectInstructions: projectInstructions.read,
   openProjectInstruction: projectInstructions.open,
