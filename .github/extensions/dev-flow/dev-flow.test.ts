@@ -634,6 +634,124 @@ describe('dev-flow', () => {
     expect((await fetch(url, { method: 'POST' })).status).toBe(405);
   });
 
+  test('C1 shows a pending session with a compact close button inside its upper-right corner', async () => {
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    const itemStyle = page.match(/\.sidebar-item \{([^}]*)\}/)?.[1];
+    const removeStyle = page.match(/\.sidebar-list \.sidebar-remove \{([^}]*)\}/)?.[1];
+
+    expect(itemStyle).toContain('position: relative');
+    expect(removeStyle).toContain('position: absolute');
+    expect(removeStyle).toContain('top: 6px');
+    expect(removeStyle).toContain('right: 6px');
+    expect(removeStyle).toContain('padding: 3px 5px');
+    expect(removeStyle).toContain('font-size: 11px');
+    expect(removeStyle).toContain('line-height: 1');
+    expect(removeStyle).not.toMatch(/(?:^|;)\s*(?:min-)?height\s*:/);
+    expect(page).toContain('.sidebar-item.has-remove > button:first-child { padding-right: 36px; }');
+    expect(page).toContain("item.classList.add('has-remove');");
+    expect(page).toContain('item.append(hideButton)');
+    expect(page).toContain('item.append(removeButton)');
+  });
+
+  test('C2 closes only the pending session whose close button is activated', async () => {
+    const { directory, registry } = await setupRegistry('session-a');
+    const other = await registerSession(directory, 'session-b', (error: Error) => { throw error; });
+    cleanup.push(() => other.close());
+    const server = createServer(
+      () => registry.list(), 'session-a', undefined, undefined, undefined,
+      (id: string) => registry.hide(id), () => registry.listActive(),
+    );
+    cleanup.push(() => server.close());
+    const url = await server.open();
+    const page = await readFile(new URL('./view.html', import.meta.url), 'utf8');
+    const sessionLoop = page.match(/for \(const id of data\.sessions\) \{[\s\S]*?^          \}/m)?.[0];
+    const hideSessionSource = page.match(/async function hideSession\(id, button\) \{[\s\S]*?^    \}/m)?.[0];
+    expect(sessionLoop).toBeDefined();
+    expect(hideSessionSource).toBeDefined();
+
+    class FakeElement {
+      children: FakeElement[] = [];
+      className = '';
+      dataset: Record<string, string> = {};
+      disabled = false;
+      textContent = '';
+      type = '';
+      attributes = new Map<string, string>();
+      listeners = new Map<string, () => void | Promise<void>>();
+      classList = { add: (name: string) => { this.className = `${this.className} ${name}`.trim(); } };
+
+      constructor(readonly tagName: string) {}
+      append(...children: FakeElement[]) { this.children.push(...children); }
+      replaceChildren(...children: FakeElement[]) { this.children = children; }
+      setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+      addEventListener(name: string, listener: () => void | Promise<void>) { this.listeners.set(name, listener); }
+      async click() { await this.listeners.get('click')?.(); }
+    }
+
+    const document = { createElement: (tagName: string) => new FakeElement(tagName) };
+    const list = new FakeElement('ul');
+    const createSidebarButton = (label: string, status: { label: string; className: string }) => {
+      const button = document.createElement('button');
+      const name = document.createElement('span');
+      name.className = 'sidebar-session-label';
+      name.textContent = label;
+      const state = document.createElement('span');
+      state.className = `queue-state sidebar-session-status ${status.className}`;
+      state.textContent = status.label;
+      button.append(name, state);
+      return button;
+    };
+    const renderSessions = new Function(
+      'data', 'runs', 'list', 'document', 'selected', 'createSidebarButton', 'sessionStatus', 'hideSession',
+      `list.replaceChildren();\n${sessionLoop}`,
+    ) as (
+      data: { sessions: string[]; currentSession: string }, runs: { id: string }[], list: FakeElement,
+      document: typeof document, selected: string,
+      createSidebarButton: (label: string, status: { label: string; className: string }) => FakeElement,
+      sessionStatus: (id: string) => { label: string; className: string },
+      hideSession: (id: string, button: FakeElement) => Promise<void>,
+    ) => void;
+    const fetchForUi = (input: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      headers.set('Origin', new URL(url).origin);
+      return fetch(new URL(input, url), { ...init, headers });
+    };
+    const error = { textContent: '', hidden: true };
+    let renderCount = 0;
+    let hideSession: (id: string, button: FakeElement) => Promise<void>;
+    const refresh = async () => {
+      const response = await fetchForUi('sessions');
+      const data = await response.json() as { sessions: string[]; currentSession: string };
+      renderSessions(data, [], list, document, 'session-a', createSidebarButton,
+        () => ({ label: 'Pending', className: 'pending' }), hideSession);
+      renderCount++;
+    };
+    hideSession = new Function(
+      'fetch', 'refresh', 'error', 'showFailurePrompt',
+      `let selected = 'session-a'; let selectedTask; let removeError;\n${hideSessionSource}\nreturn hideSession;`,
+    ) as (
+      fetcher: typeof fetchForUi, refresh: typeof refresh, failureMessage: typeof error,
+      showFailurePrompt: (prompt: unknown) => void,
+    ) => (id: string, button: FakeElement) => Promise<void>;
+    hideSession = hideSession(fetchForUi, refresh, error, () => {});
+
+    await refresh();
+    expect(list.children).toHaveLength(2);
+    expect(list.children.map((item) => item.children[0].children[0].textContent)).toEqual([
+      'session-a (current)', 'session-b',
+    ]);
+    const secondSessionBefore = list.children[1].children[0].children.map(({ textContent, className }) => [textContent, className]);
+    const firstCloseButton = list.children[0].children[1];
+    expect(firstCloseButton.attributes.get('aria-label')).toBe('Hide session: session-a');
+    await firstCloseButton.click();
+
+    expect(renderCount).toBe(2);
+    expect(list.children).toHaveLength(1);
+    expect(list.children[0].children[0].dataset.sessionId).toBe('session-b');
+    expect(list.children[0].children[0].children.map(({ textContent, className }) => [textContent, className])).toEqual(secondSessionBefore);
+    expect(await registry.list()).toEqual(['session-b']);
+  });
+
   test('C1 removes the pictured panel without changing other dashboard content', async () => {
     const { url } = await setupRunServer();
     const response = await fetch(url);

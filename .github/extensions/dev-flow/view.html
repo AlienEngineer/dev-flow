@@ -16,9 +16,10 @@
     .hint { color: #9baac0; font-size: 12px; line-height: 1.45; }
     .sidebar-hint { margin: 8px 0 16px; }
     .sidebar-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-    .sidebar-item { display: flex; align-items: stretch; gap: 6px; }
+    .sidebar-item { position: relative; display: flex; align-items: stretch; gap: 6px; }
     .sidebar-item > button:first-child { flex: 1; width: auto; min-width: 0; }
-    .sidebar-list .sidebar-remove { width: auto; flex-shrink: 0; padding: 6px 8px; border-color: #624044; background: #291a20; font-size: 11px; }
+    .sidebar-item.has-remove > button:first-child { padding-right: 36px; }
+    .sidebar-list .sidebar-remove { position: absolute; top: 6px; right: 6px; z-index: 1; width: auto; padding: 3px 5px; border-color: #624044; background: #291a20; font-size: 11px; line-height: 1; }
     .sidebar-list .sidebar-remove:hover { border-color: #b35f67; background: #382027; }
     .sidebar-list .sidebar-remove:disabled { cursor: wait; opacity: .6; }
     .sidebar-update { margin-top: auto; padding-top: 24px; }
@@ -557,6 +558,7 @@
             hideButton.textContent = 'X';
             hideButton.setAttribute('aria-label', 'Hide session: ' + id);
             hideButton.addEventListener('click', () => hideSession(id, hideButton));
+            item.classList.add('has-remove');
             item.append(hideButton);
             list.append(item);
           }
@@ -574,6 +576,7 @@
               removeButton.textContent = 'X';
               removeButton.setAttribute('aria-label', 'Remove flow: ' + (run.branch || run.id));
               removeButton.addEventListener('click', () => removeFlow(run, removeButton));
+              item.classList.add('has-remove');
               item.append(removeButton);
             }
             list.append(item);
