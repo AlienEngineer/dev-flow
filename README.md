@@ -16,7 +16,7 @@ The workflow runs Repository Setup and Task Planning, then uses the Test-case Au
 
 To update the extension and agent, click the version button in the dashboard sidebar. Restart Copilot CLI after the update completes.
 
-Repository Setup uses your `cw` and `sw` worktree functions, loaded through an interactive `zsh`. It reuses an existing bare repository, including when launched from one of its linked worktrees; otherwise, `cw` creates an isolated bare clone under `~/.copilot/dev-flow/worktrees`. Setup pins the task branch to the fetched origin default commit, then calls `sw` to switch or create its worktree. Missing functions and command failures are reported without falling back to direct Git worktree creation. Define the functions and their dependencies (including `aw` and `z`) in your interactive shell configuration.
+Repository Setup derives a branch name locally from the request and a unique run ID; it does not start a Copilot session to name the branch. It uses your `cw` and `sw` worktree functions, loaded through an interactive `zsh`. It reuses an existing bare repository, including when launched from one of its linked worktrees; otherwise, `cw` creates an isolated bare clone under `~/.copilot/dev-flow/worktrees`. Setup pins the task branch to the fetched origin default commit, then calls `sw` to switch or create its worktree. Missing functions and command failures are reported without falling back to direct Git worktree creation. Define the functions and their dependencies (including `aw` and `z`) in your interactive shell configuration.
 
 ## Recovering a run
 

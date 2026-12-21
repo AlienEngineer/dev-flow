@@ -1214,15 +1214,17 @@ describe('dev-flow', () => {
 
   test('runs queued prompts sequentially and tracks their runs', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
-    let resolveFirstName!: (value: string) => void;
-    const firstName = new Promise<string>((resolve) => { resolveFirstName = resolve; });
+    let finishFirstPlanning!: (value: string) => void;
+    const firstPlanning = new Promise<string>((resolve) => { finishFirstPlanning = resolve; });
     let clientCount = 0;
     const prompts: string[] = [];
     const workflow = createTestWorkflow({
       createClient: () => {
         const index = clientCount++;
-        const name = index === 0 ? firstName : Promise.resolve(['feature/queued-third', 'feature/queued-second'][index - 1]);
-        return fakeClient(name, undefined, { onPrompt: (prompt) => prompts.push(prompt) });
+        return fakeClient(Promise.resolve('unused'), undefined, {
+          planning: index === 0 ? firstPlanning : undefined,
+          onPrompt: (prompt) => prompts.push(prompt),
+        });
       },
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
@@ -1254,21 +1256,25 @@ describe('dev-flow', () => {
     expect(workflow.list()).toHaveLength(1);
     expect(() => workflow.start('Direct start')).toThrow('already running');
 
-    resolveFirstName('feature/queued-first');
+    finishFirstPlanning('{"tasks":["Add greeting support"]}');
     await waitFor(() => workflow.listQueue().every((item) => item.status === 'done' || item.status === 'failed'));
     expect(workflow.listQueue().map((item) => item.status)).toEqual(['done', 'done', 'done']);
-    expect(workflow.list().map((run) => run.branch)).toEqual(['feature/queued-first', 'feature/queued-third', 'feature/queued-second']);
+    const branches = workflow.list().map((run) => run.branch);
+    expect(new Set(branches).size).toBe(3);
+    expect(branches.every((branch) => branch.startsWith('dev-flow/'))).toBe(true);
     expect(prompts.some((prompt) => prompt.includes('Request:\nSecond prompt'))).toBe(true);
     expect(workflow.listQueue().map((item) => item.runId)).toEqual(workflow.list().map((run) => run.id));
   });
 
   test('queues a chat request behind a directly started flow', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
-    let resolveFirstName!: (value: string) => void;
-    const firstName = new Promise<string>((resolve) => { resolveFirstName = resolve; });
+    let finishFirstPlanning!: (value: string) => void;
+    const firstPlanning = new Promise<string>((resolve) => { finishFirstPlanning = resolve; });
     let clientCount = 0;
     const workflow = createTestWorkflow({
-      createClient: () => fakeClient(clientCount++ === 0 ? firstName : Promise.resolve('feature/queued-after-direct')),
+      createClient: () => fakeClient(Promise.resolve('unused'), undefined, {
+        planning: clientCount++ === 0 ? firstPlanning : undefined,
+      }),
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
       onError: (error: Error) => { throw error; },
@@ -1281,31 +1287,35 @@ describe('dev-flow', () => {
     expect(queued).toMatchObject({ status: 'pending', runId: null });
     expect(workflow.list()).toHaveLength(1);
 
-    resolveFirstName('feature/direct-first');
+    finishFirstPlanning('{"tasks":["Add greeting support"]}');
     await waitFor(() => workflow.listQueue()[0].status === 'done' || workflow.listQueue()[0].status === 'failed');
     expect(workflow.listQueue()[0].status).toBe('done');
-    expect(workflow.list().map((run) => run.branch)).toEqual(['feature/direct-first', 'feature/queued-after-direct']);
+    const branches = workflow.list().map((run) => run.branch);
+    expect(new Set(branches).size).toBe(2);
   });
 
-  test('tracks naming and creates and verifies the branch in a new session', async () => {
+  test('prepares a local branch name and creates and verifies the worktree before starting agents', async () => {
     const { directory, remote, worktreeDirectory } = await setupRepository();
-    let resolveName!: (value: string) => void;
     let time = 1000;
-    const name = new Promise<string>((resolve) => { resolveName = resolve; });
     const prompts: string[] = [];
     const sessions: Array<{ workingDirectory: string; agent?: string | { name: string }; customAgents?: Array<{ name: string; model?: string }>; availableTools?: string[] }> = [];
-    const workflow = createTestWorkflow({
-      createClient: () => fakeClient(name, undefined, {
-        onConflict: async (directory) => writeFile(join(directory, 'hello.txt'), 'hello\n'),
-        onPrompt: (prompt) => prompts.push(prompt),
-        onSession: (config) => sessions.push(config),
-        usage: { inputTokens: 120, outputTokens: 30 },
-        planning: Promise.resolve(JSON.stringify({ tasks: [
-          'Inspect the existing login flow',
-          'Add login support',
-          'Run focused login checks',
-        ] })),
-      }),
+    let worktreeExistsWhenClientCreated = false;
+    let workflow: ReturnType<typeof createTestWorkflow>;
+    workflow = createTestWorkflow({
+      createClient: () => {
+        worktreeExistsWhenClientCreated = workflow.list()[0].tasks[2].status === 'done';
+        return fakeClient(Promise.resolve('unused'), undefined, {
+          onConflict: async (directory) => writeFile(join(directory, 'hello.txt'), 'hello\n'),
+          onPrompt: (prompt) => prompts.push(prompt),
+          onSession: (config) => sessions.push(config),
+          usage: { inputTokens: 120, outputTokens: 30 },
+          planning: Promise.resolve(JSON.stringify({ tasks: [
+            'Inspect the existing login flow',
+            'Add login support',
+            'Run focused login checks',
+          ] })),
+        });
+      },
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
       getProjectInstructions: async () => ({ setup: 'Use the feature prefix.', planning: 'Keep the task list focused.', implementation: "Follow this project's conventions.", integration: '' }),
@@ -1315,7 +1325,7 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
     const run = workflow.start('Add login');
     expect(run.tasks.map((task: { label: string }) => task.label)).toEqual([
-      'Create a branch name', 'Pull from default branch', 'Create branch and worktree',
+      'Prepare worktree branch', 'Pull from default branch', 'Create branch and worktree',
     ]);
     expect(run.integration.map((task: { label: string }) => task.label)).toEqual([
       'Commit changes', 'Merge default branch', 'Push branch', 'Create the PR', 'Merge the PR when all checks pass',
@@ -1328,16 +1338,15 @@ describe('dev-flow', () => {
     expect(run).not.toHaveProperty('critique');
     expect(() => workflow.start('Another request')).toThrow('already running');
     time = 4500;
-    resolveName('feature/add-login');
     await waitFor(() => run.recovery.status === 'completed' || run.recovery.status === 'failed');
     expect(run.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
     expect(run.tasks.map((task: { finishedAt: number | null }) => task.finishedAt)).toEqual([4500, 4500, 4500]);
     expect(run.tasks[2].startedAt).toBe(4500);
-    expect(run.tasks[0].output).toContain('feature/add-login');
-    expect(prompts[0]).toContain('Generate one short git branch name');
-    expect(prompts[0]).toContain('Request:\nAdd login');
-    expect(prompts[1]).toContain('Keep the task list focused.');
-    expect(prompts[1]).toContain('The Implementation agent owns production changes, test changes, and test execution');
+    expect(run.branch).toMatch(/^dev-flow\/add-login-[a-f0-9]{12}$/);
+    expect(run.tasks[0].output).toContain(run.branch);
+    expect(prompts.some((prompt) => prompt.includes('Generate one short git branch name'))).toBe(false);
+    expect(prompts[0]).toContain('Keep the task list focused.');
+    expect(prompts[0]).toContain('The Implementation agent owns production changes, test changes, and test execution');
     const implementationPrompts = prompts.filter((value) => value.includes('Current task:\n'));
     expect(implementationPrompts[0]).toContain("Follow this project's conventions.");
     expect(implementationPrompts[0]).toContain('1. Inspect the existing login flow');
@@ -1352,26 +1361,26 @@ describe('dev-flow', () => {
       ['Add login support', 'done'],
       ['Run focused login checks', 'done'],
     ]);
-    expect(run.tasks[0].aiTokenUsage).toBe(150);
+    expect(run.tasks[0].aiTokenUsage).toBeUndefined();
     expect(run.planning.aiTokenUsage).toBe(150);
     expect(run.implementation.aiTokenUsage).toBe(600);
     expect(run.implementation.tasks.map((task: { aiTokenUsage: number }) => task.aiTokenUsage)).toEqual([150, 150, 150]);
     expect(run.tasks[1].output).toContain('refs/remotes/origin/main');
     expect(run.tasks[2].output).toContain('$ cw ');
-    expect(run.tasks[2].output).toContain('sw feature/add-login');
+    expect(run.tasks[2].output).toContain(`sw ${run.branch}`);
     expect((await git('git', ['branch', '--show-current'], { cwd: directory })).stdout.trim()).toBe('main');
-    expect((await git('git', ['branch', '--show-current'], { cwd: run.cwd })).stdout.trim()).toBe('feature/add-login');
+    expect((await git('git', ['branch', '--show-current'], { cwd: run.cwd })).stdout.trim()).toBe(run.branch);
     await waitFor(() => run.implementation.status === 'done');
     expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
-    expect((await git('git', ['--git-dir', remote, 'rev-parse', 'refs/heads/feature/add-login'])).stdout.trim())
+    expect((await git('git', ['--git-dir', remote, 'rev-parse', `refs/heads/${run.branch}`])).stdout.trim())
       .toBe((await git('git', ['rev-parse', 'HEAD'], { cwd: run.cwd })).stdout.trim());
     expect((await git('git', ['log', '-1', '--format=%B'], { cwd: run.cwd })).stdout)
       .toContain('Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>');
     expect(run.implementation.output).toContain('File updated');
-    expect(run.implementation.sessionId).toBe('fake-3');
-    expect(sessions[1]).toMatchObject({ agent: 'dev-flow-task-planning', customAgents: [{ name: 'dev-flow-task-planning' }], availableTools: [] });
-    expect(sessions[0].workingDirectory).toBe(run.sourceDirectory);
-    expect(sessions.slice(1).map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
+    expect(run.implementation.sessionId).toBe('fake-2');
+    expect(worktreeExistsWhenClientCreated).toBe(true);
+    expect(sessions[0]).toMatchObject({ agent: 'dev-flow-task-planning', customAgents: [{ name: 'dev-flow-task-planning' }], availableTools: [] });
+    expect(sessions.map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
   });
 
   test('C1: Repository Setup creates and checks out a new branch based on main in a linked worktree', async () => {
@@ -1391,10 +1400,9 @@ describe('dev-flow', () => {
 
     expect(run.recovery.status).toBe('completed');
     expect(run.sourceIsBare).toBe(true);
-    expect(run.sourceDirectory).toBe(sessions[0].workingDirectory);
-    expect(run.cwd).toBe(join(await realpath(bareDirectory), 'feature-bare-workflow'));
-    expect(sessions.slice(1).map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
-    expect(run.tasks[2].output).toContain('sw feature/bare-workflow');
+    expect(run.cwd).toBe(join(await realpath(bareDirectory), run.branch.replaceAll('/', '-')));
+    expect(sessions.map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
+    expect(run.tasks[2].output).toContain(`sw ${run.branch}`);
     expect((await git('git', ['branch', '--show-current'], { cwd: run.cwd })).stdout.trim()).toBe(run.branch);
     expect((await git('git', ['--git-dir', bareDirectory, 'branch', '--list', run.branch], { cwd: root })).stdout).toContain(run.branch);
     const worktrees = (await git('git', ['--git-dir', bareDirectory, 'worktree', 'list', '--porcelain'], { cwd: root })).stdout;
@@ -1410,8 +1418,8 @@ describe('dev-flow', () => {
   test('C2: Task files and commits stay in the setup worktree, not the bare checkout', async () => {
     const { bareDirectory, root, worktreeDirectory, sessions, run } = await runBareRepositoryWorkflow();
     expect(run.recovery.status).toBe('completed');
-    expect(run.cwd).toBe(join(await realpath(bareDirectory), 'feature-bare-workflow'));
-    expect(sessions.slice(1).map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
+    expect(run.cwd).toBe(join(await realpath(bareDirectory), run.branch.replaceAll('/', '-')));
+    expect(sessions.map((session) => session.workingDirectory)).toEqual([run.cwd, run.cwd, run.cwd]);
     expect((await git('git', ['branch', '--show-current'], { cwd: run.cwd })).stdout.trim()).toBe(run.branch);
     expect(await readFile(join(run.cwd, 'hello.txt'), 'utf8')).toBe('hello\n');
     expect((await git('git', ['show', 'HEAD:hello.txt'], { cwd: run.cwd })).stdout).toBe('hello\n');
@@ -1443,7 +1451,7 @@ describe('dev-flow', () => {
 
     expect(run.recovery.status).toBe('completed');
     expect(run.setupDirectory).toBe(await realpath(bareDirectory));
-    expect(run.tasks[2].output).toContain('$ sw feature/linked-setup');
+    expect(run.tasks[2].output).toContain(`$ sw ${run.branch}`);
     expect(run.tasks[2].output).not.toContain('$ cw ');
     expect((await git('git', ['branch', '--show-current'], { cwd: directory })).stdout.trim()).toBe('main');
     expect((await git('git', ['rev-parse', 'HEAD'], { cwd: directory })).stdout.trim()).toBe(sourceHead);
@@ -1476,10 +1484,10 @@ describe('dev-flow', () => {
     await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
     expect(run.recovery.status).toBe('completed');
     expect(run.branch).toBe(branchName);
-    expect(run.tasks[2].output).toContain('$ sw feature/function-retry');
+    expect(run.tasks[2].output).toContain(`$ sw ${run.branch}`);
   });
 
-  test('rejects a task branch matching the default branch before switching worktrees', async () => {
+  test('creates a task branch distinct from the default branch', async () => {
     const { bareDirectory, worktreeDirectory } = await setupBareRepository();
     const workflow = createTestWorkflow({
       worktreeDirectory,
@@ -1488,11 +1496,10 @@ describe('dev-flow', () => {
     });
     cleanup.push(() => workflow.close());
     const run = workflow.start('Create a greeting');
-    await waitFor(() => run.recovery.status === 'failed');
-    expect(run.tasks[2].status).toBe('failed');
-    expect(run.tasks[2].output).toContain('The task branch must differ');
-    expect(run.tasks[2].output).not.toContain('$ sw ');
-    expect(run.planning.status).toBe('pending');
+    await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
+    expect(run.recovery.status).toBe('completed');
+    expect(run.branch).not.toBe(run.baseBranch);
+    expect(run.tasks[2].status).toBe('done');
   });
 
   test('completes test-only implementation tasks and runs verification before integration', async () => {
@@ -1860,10 +1867,44 @@ describe('dev-flow', () => {
     expect(run.implementation.verification.status).toBe('done');
   });
 
-  test('rejects invalid names and shows git failures without completing the task', async () => {
+  test('creates a valid task branch name locally without opening a naming session', async () => {
+    const { directory, worktreeDirectory } = await setupRepository();
+    let namingPromptCount = 0;
+    let clientCreatedAfterWorktree = false;
+    let workflow: ReturnType<typeof createTestWorkflow>;
+    workflow = createTestWorkflow({
+      createClient: () => {
+        const run = workflow.list()[0];
+        clientCreatedAfterWorktree = Boolean(run.cwd && run.tasks[2].status === 'done');
+        return fakeClient(Promise.resolve('unused'), undefined, {
+          onPrompt: (prompt) => {
+            if (prompt.includes('Generate one short git branch name')) namingPromptCount++;
+          },
+        });
+      },
+      worktreeDirectory,
+      getWorkingDirectory: async () => directory,
+      onError: (error: Error) => { throw error; },
+    });
+    cleanup.push(() => workflow.close());
+    const run = workflow.start('A request');
+    await waitFor(() => ['completed', 'failed'].includes(run.recovery.status));
+
+    expect(run.recovery.status).toBe('completed');
+    expect(run.branch).toMatch(/^dev-flow\/a-request-[a-f0-9]{12}$/);
+    expect(clientCreatedAfterWorktree).toBe(true);
+    expect(namingPromptCount).toBe(0);
+    expect((await git('git', ['check-ref-format', '--branch', run.branch])).stdout.trim()).toBe(run.branch);
+  });
+
+  test('reports Git branch-name validation failures without continuing setup', async () => {
     const { directory, worktreeDirectory } = await setupRepository();
     const workflow = createTestWorkflow({
-      createClient: () => fakeClient(Promise.resolve('not a valid name')),
+      createClient: () => fakeClient(Promise.resolve('unused')),
+      runGit: async (command: string, args: string[], config: Parameters<typeof git>[2]) => {
+        if (args.includes('check-ref-format')) throw new Error('injected ref format failure');
+        return git(command, args, config);
+      },
       worktreeDirectory,
       getWorkingDirectory: async () => directory,
       onError: (error: Error) => { throw error; },
@@ -1872,23 +1913,11 @@ describe('dev-flow', () => {
     cleanup.push(() => workflow.close());
     const invalid = workflow.start('A request');
     await waitFor(() => invalid.recovery.status === 'failed');
-    expect(invalid.tasks[0].output).toContain('invalid branch name');
-    expect(invalid.tasks[0].finishedAt).toBe(6000);
+    expect(invalid.tasks[0].output).toContain('injected ref format failure');
+    expect(invalid.tasks[0].finishedAt).not.toBeNull();
     expect(invalid.tasks[1].status).toBe('pending');
     expect(invalid.tasks[2].status).toBe('pending');
     expect(invalid.implementation.status).toBe('pending');
-    const duplicateWorkflow = createTestWorkflow({
-      createClient: () => fakeClient(Promise.resolve('main')),
-      worktreeDirectory,
-      getWorkingDirectory: async () => directory,
-      onError: (error: Error) => { throw error; },
-    });
-    cleanup.push(() => duplicateWorkflow.close());
-    const duplicate = duplicateWorkflow.start('A request');
-    await waitFor(() => duplicate.recovery.status === 'failed');
-    expect(duplicate.tasks[0].status).toBe('done');
-    expect(duplicate.tasks[2].output).toContain('The task branch must differ');
-    expect(duplicate.implementation.status).toBe('pending');
   });
 
   test('does not start implementation when task planning returns an invalid task list', async () => {
@@ -1950,14 +1979,17 @@ describe('dev-flow', () => {
     expect(prompts.some((prompt) => prompt.includes('Generate one short git branch name'))).toBe(false);
   });
 
-  test('persists an intentional stop at the last completed setup step', async () => {
+  test('persists an intentional stop after setup when a planning response arrives late', async () => {
     const { directory, root, worktreeDirectory } = await setupRepository();
-    let resolveName!: (value: string) => void;
+    let finishPlanning!: (value: string) => void;
     let markPromptStarted!: () => void;
-    const name = new Promise<string>((resolve) => { resolveName = resolve; });
+    const planning = new Promise<string>((resolve) => { finishPlanning = resolve; });
     const promptStarted = new Promise<void>((resolve) => { markPromptStarted = resolve; });
     const workflow = createTestWorkflow({
-      createClient: () => fakeClient(name, undefined, { onPrompt: () => markPromptStarted() }),
+      createClient: () => fakeClient(Promise.resolve('unused'), undefined, {
+        planning,
+        onPrompt: () => markPromptStarted(),
+      }),
       worktreeDirectory,
       recoveryDirectory: join(root, 'recovery'),
       getWorkingDirectory: async () => directory,
@@ -1969,14 +2001,15 @@ describe('dev-flow', () => {
     await promptStarted;
     await workflow.close();
     expect(run.recovery.status).toBe('stopped');
-    expect(run.tasks[0].status).toBe('stopped');
+    expect(run.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
+    expect(run.planning.status).toBe('stopped');
 
-    resolveName('feature/stopped');
-    await waitFor(() => run.recovery.status === 'stopped' && run.tasks[0].status === 'done');
+    finishPlanning('{"tasks":["Add greeting support"]}');
+    await waitFor(() => run.recovery.status === 'stopped' && run.planning.status === 'done');
     await workflow.flush();
     const persisted = (await (await createRecoveryStore(join(root, 'recovery'))).load())[0];
-    expect(persisted.recovery).toMatchObject({ status: 'stopped', currentStepId: null, lastCompletedStepId: 'name' });
-    expect(persisted.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'pending', 'pending']);
+    expect(persisted.recovery).toMatchObject({ status: 'stopped', currentStepId: null, lastCompletedStepId: 'planning' });
+    expect(persisted.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
   });
 
   test('marks persisted in-progress work stopped without resetting completed or pending tasks', async () => {
@@ -2096,7 +2129,7 @@ describe('dev-flow', () => {
     await waitFor(() => resumed.recovery.status === 'completed');
     expect(resumed.tasks.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'done']);
     expect(resumed.planning.status).toBe('done');
-    expect(prompts.filter((prompt) => prompt.includes('Generate one short git branch name')).length).toBe(1);
+    expect(prompts.some((prompt) => prompt.includes('Generate one short git branch name'))).toBe(false);
     expect(prompts.filter((prompt) => prompt.includes('Define an ordered, request-specific list')).length).toBe(2);
     await expect(restarted.retry(run.id)).rejects.toMatchObject({ statusCode: 409 });
   });
@@ -2258,7 +2291,7 @@ describe('dev-flow', () => {
     const run = workflow.start('Implement a change');
     await waitFor(() => run.recovery.status === 'failed');
     expect(run.tasks[0].output).toContain('checkout must be clean');
-    expect(clients).toBe(1);
+    expect(clients).toBe(0);
     expect(await readFile(join(directory, 'personal.txt'), 'utf8')).toBe('existing work');
   });
 
@@ -2415,7 +2448,7 @@ describe('dev-flow', () => {
     expect(run.recovery.question).toBeUndefined();
     expect(conflictAttempts).toBe(2);
     expect(conflictPrompts.at(-1)).toContain('never ask the user to confirm that conflicts are resolved');
-    expect((await git('git', ['--git-dir', remote, 'show', 'refs/heads/feature/pre-resolved:shared.txt'])).stdout)
+    expect((await git('git', ['--git-dir', remote, 'show', `refs/heads/${run.branch}:shared.txt`])).stdout)
       .toBe('resolved externally\n');
   });
 
@@ -2472,7 +2505,7 @@ describe('dev-flow', () => {
     expect(conflictPrompts.at(-1)).toContain('never ask the user to confirm that conflicts are resolved');
     expect(run.recovery.status).toBe('completed');
     expect(run.recovery.question).toBeUndefined();
-    expect((await git('git', ['--git-dir', remote, 'show', 'refs/heads/feature/conflict:shared.txt'])).stdout).toBe('resolved\n');
+    expect((await git('git', ['--git-dir', remote, 'show', `refs/heads/${run.branch}:shared.txt`])).stdout).toBe('resolved\n');
     expect((await git('git', ['log', '-1', '--format=%B'], { cwd: run.cwd })).stdout)
       .toContain('Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>');
   });
@@ -2519,7 +2552,7 @@ describe('dev-flow', () => {
     expect(run.recovery.question).toBeUndefined();
     expect(run.recovery.options).toBeUndefined();
     expect(conflictAttempts).toBe(3);
-    await expect(git('git', ['--git-dir', remote, 'rev-parse', '--verify', 'refs/heads/feature/unresolved']))
+    await expect(git('git', ['--git-dir', remote, 'rev-parse', '--verify', `refs/heads/${run.branch}`]))
       .rejects.toThrow();
   });
 
@@ -2598,7 +2631,7 @@ describe('dev-flow', () => {
     expect(run.integration.map((task: { status: string }) => task.status)).toEqual(['done', 'done', 'failed', 'pending', 'pending', 'pending']);
     expect(run.recovery.question).toBeUndefined();
     expect(run.integration[2].output).toContain('push denied');
-    await expect(git('git', ['--git-dir', remote, 'rev-parse', '--verify', 'refs/heads/feature/push-fails'])).rejects.toThrow();
+    await expect(git('git', ['--git-dir', remote, 'rev-parse', '--verify', `refs/heads/${run.branch}`])).rejects.toThrow();
   });
 
   test('leaves push pending when conflict resolution fails', async () => {

@@ -13,6 +13,11 @@ const execFileAsync = promisify(execFile);
 const verificationAttempts = 3;
 const blockedResolutionAttempts = 3;
 
+function branchNameFor(prompt, runId) {
+  const slug = prompt.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60).replace(/-+$/g, '') || 'task';
+  return `dev-flow/${slug}-${runId.replaceAll('-', '').slice(0, 12)}`;
+}
+
 function blockedStepChoice(answer) {
   const requestsSolution = /\b(solution|solve|fix)\b/i.test(answer);
   const requestsInterruption = /\b(interrupt|stop|cancel)\b/i.test(answer);
@@ -313,10 +318,6 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         await persistRun(run);
       }
       const sourceGit = (args, task) => git(root, args, task, sourceIsBare);
-      client = createClient(worktree ?? root);
-      clients.add(client);
-      const instructions = await getProjectInstructions();
-
       if (naming.status !== 'done') {
         current = naming;
         if (!sourceIsBare && await sourceGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], naming)) {
@@ -327,31 +328,8 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
         run.sourceHead = sourceHead;
         await persistRun(run);
         if (closed) throw new Error('Dev Flow is shutting down.');
-        const session = await client.createSession({
-          sessionId: randomUUID(),
-          name: 'Dev Flow branch setup',
-          workingDirectory: root,
-          availableTools: [],
-          streaming: true,
-          onPermissionRequest: () => ({ kind: 'denied-by-rules', rules: [] }),
-        });
-        trackAiUsage(session, naming);
-        let streamed = false;
-        session.on('assistant.message_delta', (event) => {
-          streamed = true;
-          naming.output += event.data.deltaContent;
-        });
-        const response = await session.sendAndWait({
-          prompt: `Generate one short git branch name for the following request. Return only the branch name, using letters, digits, hyphens, underscores and slashes. Do not execute any commands.${instructions.setup ? `\n\nProject-specific setup instructions:\n${instructions.setup}` : ''}\n\nRequest:\n${prompt}`,
-        }, 120000);
-        const raw = response?.data?.content;
-        if (typeof raw !== 'string' || !raw.trim()) throw new Error('Copilot did not return a branch name.');
-        if (!streamed) naming.output += raw;
-        const name = raw.trim();
-        if (!/^[A-Za-z0-9][A-Za-z0-9/_-]{0,100}$/.test(name)) {
-          throw new Error('Copilot returned an invalid branch name.');
-        }
-        naming.output += '\n';
+        const name = branchNameFor(prompt, run.id);
+        naming.output += `${name}\n`;
         await sourceGit(['check-ref-format', '--branch', name], naming);
         run.branch = name;
         await completeStep(run, naming);
@@ -469,6 +447,10 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
           throw new Error('The saved worktree path does not match this run.');
         }
       }
+
+      client = createClient(worktree);
+      clients.add(client);
+      const instructions = await getProjectInstructions();
 
       if (run.planning.status !== 'done') {
         current = run.planning;
@@ -875,7 +857,7 @@ export function createWorkflow({ ownerSessionId, worktreeDirectory, recoveryDire
       cwd: null,
       branch: null,
       tasks: [
-        { id: 'name', label: 'Create a branch name', status: 'pending', output: '', startedAt: null, finishedAt: null },
+        { id: 'name', label: 'Prepare worktree branch', status: 'pending', output: '', startedAt: null, finishedAt: null },
         { id: 'pull', label: 'Pull from default branch', status: 'pending', output: '', startedAt: null, finishedAt: null },
         { id: 'branch', label: 'Create branch and worktree', status: 'pending', output: '', startedAt: null, finishedAt: null },
       ],
